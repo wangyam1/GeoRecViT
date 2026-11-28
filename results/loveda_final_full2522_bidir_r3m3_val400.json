@@ -1,0 +1,35 @@
+[
+  {
+    "epoch": 1,
+    "train_loss": 3.9595,
+    "val_mIoU": 51.34,
+    "val_per_round_mIoU": [
+      51.95,
+      51.69,
+      51.34
+    ],
+    "boundary_per_round_mIoU": [
+      28.65,
+      28.98,
+      29.13
+    ],
+    "active_window_per_round_mIoU": [
+      48.96,
+      48.47,
+      47.88
+    ],
+    "avg_val_latency_ms": 2527.4,
+    "val_mF1": 66.97,
+    "val_OA": 68.43,
+    "per_class_IoU": {
+      "background": 46.85,
+      "building": 66.71,
+      "road": 61.35,
+      "water": 52.66,
+      "barren": 28.71,
+      "forest": 43.49,
+      "agricultural": 59.64
+    },
+    "elapsed_sec": 4809.0
+  }
+]

@@ -1,0 +1,52 @@
+[
+  {
+    "epoch": 1,
+    "train_loss": 1.3179,
+    "val_mIoU": 51.95,
+    "val_per_round_mIoU": [
+      51.95
+    ],
+    "boundary_per_round_mIoU": [
+      28.65
+    ],
+    "active_window_per_round_mIoU": [],
+    "avg_val_latency_ms": 1995.17,
+    "val_mF1": 67.59,
+    "val_OA": 69.07,
+    "per_class_IoU": {
+      "background": 48.29,
+      "building": 66.72,
+      "road": 60.45,
+      "water": 55.54,
+      "barren": 30.52,
+      "forest": 42.85,
+      "agricultural": 59.26
+    },
+    "elapsed_sec": 6565.3
+  },
+  {
+    "epoch": 2,
+    "train_loss": 1.0797,
+    "val_mIoU": 51.13,
+    "val_per_round_mIoU": [
+      51.13
+    ],
+    "boundary_per_round_mIoU": [
+      29.48
+    ],
+    "active_window_per_round_mIoU": [],
+    "avg_val_latency_ms": 1994.07,
+    "val_mF1": 66.54,
+    "val_OA": 68.78,
+    "per_class_IoU": {
+      "background": 47.83,
+      "building": 67.96,
+      "road": 60.31,
+      "water": 53.57,
+      "barren": 24.13,
+      "forest": 44.57,
+      "agricultural": 59.53
+    },
+    "elapsed_sec": 13126.0
+  }
+]

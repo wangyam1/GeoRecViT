@@ -1,0 +1,69 @@
+{
+  "dataset": "loveda",
+  "params": {
+    "total_params": 1164556636,
+    "trainable_params": 20917286,
+    "frozen_params": 1143639350
+  },
+  "sweeps": [
+    {
+      "top_m_windows": 3,
+      "active_window_ratio": 0.333,
+      "avg_latency_ms_at_max_R": 7572.01,
+      "by_round": {
+        "R=1": {
+          "mIoU": 52.82,
+          "mF1": 68.34,
+          "OA": 69.82,
+          "per_class_IoU": {
+            "background": 48.92,
+            "building": 67.42,
+            "road": 60.82,
+            "water": 57.59,
+            "barren": 30.87,
+            "forest": 44.1,
+            "agricultural": 60.05
+          }
+        },
+        "R=2": {
+          "mIoU": 52.58,
+          "mF1": 68.1,
+          "OA": 69.56,
+          "per_class_IoU": {
+            "background": 48.2,
+            "building": 67.43,
+            "road": 61.51,
+            "water": 55.86,
+            "barren": 30.04,
+            "forest": 44.66,
+            "agricultural": 60.37
+          }
+        },
+        "R=3": {
+          "mIoU": 52.21,
+          "mF1": 67.72,
+          "OA": 69.2,
+          "per_class_IoU": {
+            "background": 47.46,
+            "building": 67.43,
+            "road": 61.79,
+            "water": 54.73,
+            "barren": 28.93,
+            "forest": 44.76,
+            "agricultural": 60.35
+          }
+        }
+      },
+      "boundary_by_round_mIoU": {
+        "R=1": 28.89,
+        "R=2": 29.3,
+        "R=3": 29.48
+      },
+      "active_window_by_round_mIoU": {
+        "R=1": 49.87,
+        "R=2": 49.47,
+        "R=3": 48.97
+      }
+    }
+  ]
+}
