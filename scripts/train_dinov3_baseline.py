@@ -28,8 +28,10 @@ from georecvit.models import DINOv3Expert, DINOv3OnlySegmenter
 from georecvit.utils import (
     SegmentationMeter,
     build_dataset_manifest,
+    compute_confusion_matrix,
     compute_per_image_miou,
     extract_boundary_mask,
+    split_train_dev_dataset,
 )
 
 
@@ -55,6 +57,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--hidden_dim", type=int, default=256)
     p.add_argument("--max_train_samples", type=int, default=-1)
     p.add_argument("--max_val_samples", type=int, default=-1)
+    p.add_argument("--dev_val_fraction", type=float, default=0.0, help="If >0 (e.g. 0.10), hold out deterministic internal dev split from train for best-checkpoint selection and evaluate official val ONCE at end")
+    p.add_argument("--dev_split_seed", type=int, default=None, help="Optional fixed seed for train/dev split (defaults to --seed)")
     p.add_argument("--eval_full_val", action="store_true")
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--seed", type=int, default=42)
@@ -80,6 +84,8 @@ def evaluate(
     use_amp: bool,
     num_rounds: int,
     top_m_windows: int,
+    desc_prefix: str = "Val",
+    collect_cm: bool = True,
 ) -> dict:
     model.eval()
     meters = [SegmentationMeter(len(class_names), class_names, ignore_index) for _ in range(num_rounds)]
@@ -91,11 +97,19 @@ def evaluate(
     )
     per_img_miou = {f"R={r + 1}": [] for r in range(num_rounds)}
     per_img_bnd_miou = {f"R={r + 1}": [] for r in range(num_rounds)}
+    per_tile_cm = {f"R={r + 1}": [] for r in range(num_rounds)}
+    per_tile_bnd_cm = {f"R={r + 1}": [] for r in range(num_rounds)}
+    sample_ids: list[str] = []
     t_total = 0.0
     n_img = 0
-    for batch in tqdm(val_loader, desc=f"Val(DINOv3 R={num_rounds},M={top_m_windows})", leave=False):
+    for batch in tqdm(val_loader, desc=f"{desc_prefix}(DINOv3 R={num_rounds},M={top_m_windows})", leave=False):
         images = batch["image"].to(device, non_blocking=True)
         masks = batch["mask"].to(device, non_blocking=True)
+        batch_ids = batch.get("sample_id")
+        if batch_ids is not None:
+            sample_ids.extend(str(s) for s in batch_ids)
+        else:
+            sample_ids.extend(str(n_img + b) for b in range(images.shape[0]))
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
@@ -130,22 +144,34 @@ def evaluate(
                 per_img_bnd_miou[rk].append(
                     compute_per_image_miou(pred[b], b_targets[b], len(class_names), ignore_index)
                 )
+                if collect_cm:
+                    per_tile_cm[rk].append(
+                        compute_confusion_matrix(pred[b], masks[b], len(class_names), ignore_index)
+                    )
+                    per_tile_bnd_cm[rk].append(
+                        compute_confusion_matrix(pred[b], b_targets[b], len(class_names), ignore_index)
+                    )
 
     per_round = [m.compute() for m in meters]
     final_rk = f"R={num_rounds}"
-    return {
+    res = {
         "final": per_round[-1],
         "per_round_mIoU": [r["mIoU"] for r in per_round],
         "boundary_per_round_mIoU": [m.compute()["mIoU"] for m in boundary_meters],
         "active_window_per_round_mIoU": (
             [m.compute()["mIoU"] for m in active_meters] if active_meters is not None else []
         ),
+        "sample_ids": sample_ids,
         "per_image_val_mIoU": per_img_miou[final_rk],
         "per_image_by_round_mIoU": per_img_miou,
         "per_image_by_round_bnd_mIoU": per_img_bnd_miou,
         "avg_val_latency_ms": round(1000.0 * t_total / max(n_img, 1), 2),
         "per_round": per_round,
     }
+    if collect_cm:
+        res["per_tile_cm"] = per_tile_cm
+        res["per_tile_bnd_cm"] = per_tile_bnd_cm
+    return res
 
 
 def main() -> None:
@@ -187,27 +213,58 @@ def main() -> None:
     param_info = model.count_parameters()
     print(f"[dinov3_only] R={args.num_rounds}, M={args.top_m_windows}, Params: {param_info}", flush=True)
 
-    train_ds, val_ds = build_rs_datasets(
+    full_train_ds, official_val_ds = build_rs_datasets(
         cfg,
         cache_dir=args.cache_dir,
         max_train_samples=(args.max_train_samples if args.max_train_samples > 0 else None),
         max_val_samples=(args.max_val_samples if args.max_val_samples > 0 else None),
     )
+    dev_ds = None
+    if args.dev_val_fraction > 0.0:
+        dev_seed = args.seed if args.dev_split_seed is None else int(args.dev_split_seed)
+        train_ds, dev_ds = split_train_dev_dataset(
+            full_train_ds,
+            dev_fraction=args.dev_val_fraction,
+            seed=dev_seed,
+        )
+        select_ds = dev_ds
+        select_split = "internal_dev"
+        print(
+            f"[dinov3_only] Internal dev split active (frac={args.dev_val_fraction}, seed={dev_seed}): "
+            f"train={len(train_ds)}, dev={len(dev_ds)}, official_val={len(official_val_ds)}",
+            flush=True,
+        )
+    else:
+        train_ds = full_train_ds
+        select_ds = official_val_ds
+        select_split = "official_val"
+
     manifest = build_dataset_manifest(
         train_ds,
-        val_ds,
+        official_val_ds,
+        dev_ds=dev_ds,
         extra={
             "dataset": ds_cfg["name"],
             "seed": args.seed,
             "precision": args.precision,
+            "hidden_dim": int(args.hidden_dim),
+            "selection_split": select_split,
+            "dev_val_fraction": float(args.dev_val_fraction),
             "args": vars(args),
         },
         assert_no_overlap=True,
+        include_all_ids=True,
     )
     train_loader = DataLoader(
-        train_ds, batch_size=args.batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=2,
+        pin_memory=True,
+        drop_last=(len(train_ds) >= args.batch_size),
     )
-    val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
+    select_loader = DataLoader(select_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
+    official_val_loader = DataLoader(official_val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
 
     criterion = MultiRoundSegmentationLoss(
         ignore_index=int(ds_cfg.get("ignore_index", 255)),
@@ -249,7 +306,9 @@ def main() -> None:
     save_dir.mkdir(parents=True, exist_ok=True)
 
     best_miou = -1.0
+    best_epoch = 0
     best_state = None
+    best_eval_res: dict | None = None
     best_per_image_val_miou: list = []
     best_per_image_by_round_miou: dict = {}
     best_per_image_by_round_bnd_miou: dict = {}
@@ -280,12 +339,22 @@ def main() -> None:
                 scheduler.step()
 
         val_res = evaluate(
-            model, val_loader, class_names, ignore_index, device, amp_dtype, use_amp,
-            args.num_rounds, args.top_m_windows,
+            model,
+            select_loader,
+            class_names,
+            ignore_index,
+            device,
+            amp_dtype,
+            use_amp,
+            args.num_rounds,
+            args.top_m_windows,
+            desc_prefix=("Dev" if dev_ds is not None else "Val"),
+            collect_cm=(dev_ds is None),
         )
         cur_miou = float(val_res["final"]["mIoU"])
         rec = {
             "epoch": ep,
+            "selection_split": select_split,
             "train_loss": round(loss_acc / max(steps, 1), 4),
             "val_mIoU": cur_miou,
             "val_per_round_mIoU": val_res["per_round_mIoU"],
@@ -298,15 +367,18 @@ def main() -> None:
             "elapsed_sec": round(time.time() - t0, 1),
         }
         history.append(rec)
+        split_tag = "dev_mIoU" if dev_ds is not None else "val_mIoU"
         print(
             f"[dinov3_only] ep={ep}/{args.epochs} loss={rec['train_loss']:.4f} "
-            f"val_mIoU={cur_miou:.2f} rounds={rec['val_per_round_mIoU']} "
+            f"{split_tag}={cur_miou:.2f} rounds={rec['val_per_round_mIoU']} "
             f"bnd={rec['boundary_per_round_mIoU']} active={rec['active_window_per_round_mIoU']} "
             f"ms={rec['avg_val_latency_ms']}",
             flush=True,
         )
         if cur_miou > best_miou:
             best_miou = cur_miou
+            best_epoch = ep
+            best_eval_res = val_res
             best_per_image_val_miou = val_res["per_image_val_mIoU"]
             best_per_image_by_round_miou = val_res["per_image_by_round_mIoU"]
             best_per_image_by_round_bnd_miou = val_res["per_image_by_round_bnd_mIoU"]
@@ -317,47 +389,109 @@ def main() -> None:
             }
             torch.save({"decoder": best_state, "meta": rec, "params": param_info}, save_dir / "dinov3_only_best.pt")
 
-    full_val_res = None
-    full_val_manifest = None
-    if args.eval_full_val and best_state is not None:
+    final_official_val = best_eval_res
+    if dev_ds is not None and best_state is not None:
         model.load_state_dict(best_state, strict=False)
-        _, full_val_ds = build_rs_datasets(cfg, cache_dir=args.cache_dir, max_train_samples=4, max_val_samples=None)
-        full_val_manifest = build_dataset_manifest(None, full_val_ds, assert_no_overlap=False)
-        full_loader = DataLoader(full_val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
-        full_val_res = evaluate(
-            model, full_loader, class_names, ignore_index, device, amp_dtype, use_amp,
-            args.num_rounds, args.top_m_windows,
+        final_official_val = evaluate(
+            model,
+            official_val_loader,
+            class_names,
+            ignore_index,
+            device,
+            amp_dtype,
+            use_amp,
+            args.num_rounds,
+            args.top_m_windows,
+            desc_prefix="OfficialVal",
+            collect_cm=True,
         )
+        best_per_image_val_miou = final_official_val["per_image_val_mIoU"]
+        best_per_image_by_round_miou = final_official_val["per_image_by_round_mIoU"]
+        best_per_image_by_round_bnd_miou = final_official_val["per_image_by_round_bnd_mIoU"]
         print(
-            f"[dinov3_only] FULL VAL ({len(full_val_ds)} imgs): "
-            f"rounds={full_val_res['per_round_mIoU']} bnd={full_val_res['boundary_per_round_mIoU']} "
-            f"mF1={full_val_res['final']['mF1']:.2f} OA={full_val_res['final']['OA']:.2f}",
+            f"[dinov3_only] LOCKED BEST (ep={best_epoch}, dev={best_miou:.2f}%) -> "
+            f"OFFICIAL VAL ({len(official_val_ds)} imgs): "
+            f"rounds={final_official_val['per_round_mIoU']} "
+            f"bnd={final_official_val['boundary_per_round_mIoU']} "
+            f"mF1={final_official_val['final']['mF1']:.2f} "
+            f"OA={final_official_val['final']['OA']:.2f}",
             flush=True,
         )
 
+    full_val_res = None
+    full_val_manifest = None
+    if args.eval_full_val and best_state is not None:
+        if dev_ds is not None and args.max_val_samples <= 0 and final_official_val is not None:
+            full_val_res = final_official_val
+            full_val_manifest = build_dataset_manifest(
+                None, official_val_ds, assert_no_overlap=False, include_all_ids=True
+            )
+        else:
+            model.load_state_dict(best_state, strict=False)
+            _, full_val_ds = build_rs_datasets(
+                cfg, cache_dir=args.cache_dir, max_train_samples=4, max_val_samples=None, allow_val_fallback=True
+            )
+            full_val_manifest = build_dataset_manifest(
+                None, full_val_ds, assert_no_overlap=False, include_all_ids=True
+            )
+            full_loader = DataLoader(full_val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
+            full_val_res = evaluate(
+                model,
+                full_loader,
+                class_names,
+                ignore_index,
+                device,
+                amp_dtype,
+                use_amp,
+                args.num_rounds,
+                args.top_m_windows,
+                desc_prefix="FullVal",
+                collect_cm=True,
+            )
+            print(
+                f"[dinov3_only] FULL VAL ({len(full_val_ds)} imgs): "
+                f"rounds={full_val_res['per_round_mIoU']} bnd={full_val_res['boundary_per_round_mIoU']} "
+                f"mF1={full_val_res['final']['mF1']:.2f} OA={full_val_res['final']['OA']:.2f}",
+                flush=True,
+            )
+
+    assert final_official_val is not None
     summary = {
         "dataset": ds_cfg["name"],
         "dinov3_dir": args.dinov3_dir,
         "seed": args.seed,
         "precision": args.precision,
+        "hidden_dim": int(args.hidden_dim),
         "num_rounds": args.num_rounds,
         "top_m_windows": args.top_m_windows,
+        "selection_split": select_split,
+        "dev_val_fraction": float(args.dev_val_fraction),
         "params": param_info,
         "train_samples": len(train_ds),
-        "val_samples": len(val_ds),
+        "val_samples": len(official_val_ds),
         "train_ids_sha256": manifest["train_ids_sha256"],
         "val_ids_sha256": manifest["val_ids_sha256"],
         "train_val_overlap_count": manifest["train_val_overlap_count"],
         "gpu_name": manifest["gpu_name"],
         "manifest": manifest,
-        "best_val_mIoU": best_miou,
+        "best_epoch": best_epoch,
+        "best_selection_mIoU": best_miou,
+        "best_val_mIoU": float(final_official_val["final"]["mIoU"]),
         "per_image_val_mIoU": best_per_image_val_miou,
         "per_image_by_round_mIoU": best_per_image_by_round_miou,
         "per_image_by_round_bnd_mIoU": best_per_image_by_round_bnd_miou,
+        "val_sample_ids": final_official_val.get("sample_ids", []),
+        "per_tile_cm": final_official_val.get("per_tile_cm", {}),
+        "per_tile_bnd_cm": final_official_val.get("per_tile_bnd_cm", {}),
         "history": history,
+        "final_official_val": final_official_val,
         "full_val": full_val_res,
         "full_val_manifest": full_val_manifest,
     }
+    if dev_ds is not None:
+        summary["dev_samples"] = len(dev_ds)
+        summary["dev_history"] = history
+        summary["best_dev_mIoU"] = best_miou
     with open(save_dir / "train_history.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
     if args.output_json:

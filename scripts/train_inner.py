@@ -27,7 +27,11 @@ from georecvit.models import (
     SAM2RecursiveBackbone,
     SAM3RecursiveBackbone,
 )
-from georecvit.utils import build_dataset_manifest, save_georecvit_links
+from georecvit.utils import (
+    build_dataset_manifest,
+    save_georecvit_links,
+    split_train_dev_dataset,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -39,10 +43,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--dinov3_dir", type=str, required=True)
     p.add_argument("--cache_dir", type=str, default="/content/georecvit_cache/datasets")
     p.add_argument("--save_dir", type=str, default="/content/georecvit_cache/checkpoints/inner")
+    p.add_argument("--output_json", type=str, default="", help="Optional explicit path for Stage-1 manifest JSON")
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--batch_size", type=int, default=None)
     p.add_argument("--lr", type=float, default=None)
     p.add_argument("--max_samples", "--max_train_samples", dest="max_samples", type=int, default=None)
+    p.add_argument("--dev_val_fraction", type=float, default=0.0, help="If >0, exclude deterministic internal dev split from Stage-1 training to prevent unlabeled dev leakage")
+    p.add_argument("--dev_split_seed", type=int, default=None, help="Optional fixed seed for train/dev split (defaults to --seed)")
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
@@ -131,26 +138,52 @@ def main() -> None:
         inner_params, lr=lr, weight_decay=float(t_cfg.get("weight_decay", 0.01)), betas=(0.9, 0.95)
     )
 
-    train_ds, val_ds = build_rs_datasets(
-        cfg, cache_dir=args.cache_dir, max_train_samples=max_samples, max_val_samples=4
+    full_train_ds, val_ds = build_rs_datasets(
+        cfg,
+        cache_dir=args.cache_dir,
+        max_train_samples=(max_samples if max_samples > 0 else None),
+        max_val_samples=None,
     )
+    dev_ds = None
+    if args.dev_val_fraction > 0.0:
+        dev_seed = args.seed if args.dev_split_seed is None else int(args.dev_split_seed)
+        train_ds, dev_ds = split_train_dev_dataset(
+            full_train_ds,
+            dev_fraction=args.dev_val_fraction,
+            seed=dev_seed,
+        )
+        print(
+            f"[inner] Excluding internal dev split (frac={args.dev_val_fraction}, seed={dev_seed}): "
+            f"train={len(train_ds)}, dev_excluded={len(dev_ds)}, official_val={len(val_ds)}",
+            flush=True,
+        )
+    else:
+        train_ds = full_train_ds
     manifest = build_dataset_manifest(
         train_ds,
         val_ds,
+        dev_ds=dev_ds,
         extra={
             "dataset": ds_cfg["name"],
             "expert_a": args.expert_a,
             "precision": args.precision,
             "seed": args.seed,
+            "dev_val_fraction": float(args.dev_val_fraction),
             "args": vars(args),
             "trainable_params": sum(p.numel() for p in inner_params),
             "param_counts": model.count_parameters(),
             "epochs": epochs,
         },
         assert_no_overlap=True,
+        include_all_ids=True,
     )
     loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=2,
+        pin_memory=True,
+        drop_last=(len(train_ds) >= batch_size),
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs * len(loader)))
     scaler = torch.amp.GradScaler("cuda", enabled=(args.precision == "fp16" and device.type == "cuda"))
@@ -205,6 +238,12 @@ def main() -> None:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     with open(manifest_path, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
+    if args.output_json:
+        out_p = Path(args.output_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_p, "w", encoding="utf-8") as f:
+            json.dump(manifest, f, indent=2)
+        print(f"[inner] Saved Stage-1 manifest copy to {out_p}", flush=True)
     print(f"[inner] Saved inner warm-start checkpoint to {ckpt_path}", flush=True)
     print(f"[inner] Saved Stage-1 manifest to {manifest_path}", flush=True)
 

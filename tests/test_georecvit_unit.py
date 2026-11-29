@@ -33,10 +33,15 @@ from georecvit.models.uncertainty_router import gather_selected_windows, scatter
 from georecvit.utils import (
     SegmentationMeter,
     build_dataset_manifest,
+    compute_confusion_matrix,
     compute_per_image_miou,
     extract_boundary_mask,
     load_georecvit_links,
+    load_georecvit_meta,
+    metrics_from_confusion_matrix,
     save_georecvit_links,
+    split_train_dev_dataset,
+    summarize_dataset,
 )
 
 
@@ -724,6 +729,408 @@ def test_repro_manifest_and_per_image_miou() -> None:
     assert compute_per_image_miou(torch.zeros((4, 4), dtype=torch.long), all_ign, num_classes=4, ignore_index=255) == 0.0
 
 
+def test_decoder_only_recursion_and_frozen_anchor(tmp_path: Optional[Path] = None) -> None:
+    if tmp_path is None:
+        with tempfile.TemporaryDirectory() as td:
+            test_decoder_only_recursion_and_frozen_anchor(Path(td))
+            return
+    torch.manual_seed(31)
+
+    class _CountingSAM3(_MockSAM3Wrapper):
+        def __init__(self) -> None:
+            super().__init__(pe_dim=64, d_model=32, grid=12, window_size=4)
+            self.late_vit_calls = 0
+            self.neck_calls = 0
+            self.decode_calls = 0
+
+        def forward_late_vit(self, *args, **kwargs):
+            self.late_vit_calls += 1
+            return super().forward_late_vit(*args, **kwargs)
+
+        def forward_neck(self, *args, **kwargs):
+            self.neck_calls += 1
+            return super().forward_neck(*args, **kwargs)
+
+        def forward_concept_decode(self, *args, **kwargs):
+            self.decode_calls += 1
+            return super().forward_concept_decode(*args, **kwargs)
+
+    class _CountingDINO(_MockDINOv3Expert):
+        def __init__(self) -> None:
+            super().__init__(sat_dim=64, grid=12, patch_grid=6)
+            self.forward_late_calls = 0
+
+        def forward_late(self, *args, **kwargs):
+            self.forward_late_calls += 1
+            return super().forward_late(*args, **kwargs)
+
+    sam3 = _CountingSAM3()
+    dino = _CountingDINO()
+    cfg = GeoRecViTConfig(
+        num_classes=7,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=3,
+        sparse_top_windows=3,
+        bidir_sat_recursion=True,  # must be suppressed when decoder_only_recursion=True
+        decoder_only_recursion=True,
+        anchor_perturb_prob=0.5,
+    )
+    model = GeoRecViT(sam3, dino, cfg)
+
+    # Late-ViT re-entry links must NOT be instantiated in decoder-only mode
+    for link_name in (
+        "feedback_outer_link",
+        "pe_to_sat_outer_link",
+        "sat_feedback_link",
+        "sat_inner_link",
+        "sat_to_pe_delta_link",
+    ):
+        assert getattr(model, link_name) is None, f"{link_name} should be None in decoder_only_recursion mode"
+    assert model.router is not None and model.sparse_refiner is not None
+
+    model.freeze_round1_anchor()
+    model.train()
+
+    imgs = torch.rand(2, 3, 24, 24)
+    masks = torch.randint(0, 7, (2, 24, 24))
+    prompts = [f"class_{i}" for i in range(7)]
+
+    out = model(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=3, return_routing=True)
+    assert len(out["round_logits"]) == 3
+    assert len(out["routing_history"]) == 2
+    assert out["active_ratios"] == [1.0, 3.0 / 9.0, 3.0 / 9.0]
+
+    # Critical invariant: late ViT, neck, concept decode, and DINO late blocks are called ONCE (Round 1 only)!
+    assert sam3.late_vit_calls == 1, f"Expected 1 late_vit call, got {sam3.late_vit_calls}"
+    assert sam3.neck_calls == 1, f"Expected 1 neck call, got {sam3.neck_calls}"
+    assert sam3.decode_calls == 1, f"Expected 1 concept decode call, got {sam3.decode_calls}"
+    assert dino.forward_late_calls == 1, f"Expected 1 DINO forward_late call (R1 only), got {dino.forward_late_calls}"
+
+    crit = MultiRoundSegmentationLoss(ignore_index=255, active_refine_weight=1.5, skip_round1_loss=True)
+    crit(out["round_logits"], masks, active_masks_hi=out["active_masks_hi"])["loss"].backward()
+
+    # ONLY router + sparse_refiner receive gradients; Round-1 anchor & backbones stay frozen!
+    for active_name in ("router", "sparse_refiner"):
+        mod = getattr(model, active_name)
+        assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in mod.parameters()), (
+            f"Decoder-only module {active_name} received no grad!"
+        )
+    for frozen_name in ("sat_outer_link", "inner_link", "readout"):
+        assert all(p.grad is None for p in getattr(model, frozen_name).parameters()), (
+            f"Anchor module {frozen_name} should stay frozen!"
+        )
+    assert all(p.grad is None for p in sam3.parameters())
+    assert all(p.grad is None for p in dino.parameters())
+
+    # Exact 0.00000 native logit-grid drift outside union of active windows in eval()
+    model.eval()
+    sam3.late_vit_calls = 0
+    sam3.neck_calls = 0
+    dino.forward_late_calls = 0
+    with torch.no_grad():
+        ev = model(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=3)
+    assert sam3.late_vit_calls == 1 and sam3.neck_calls == 1 and dino.forward_late_calls == 1
+    delta_l2 = (ev["round_logits"][-1] - ev["round_logits"][0]).norm(dim=1, keepdim=True)
+    union_act = torch.stack(ev["active_masks_hi"], dim=0).amax(dim=0) > 0.5
+    assert delta_l2[~union_act].max().item() == 0.0
+    assert delta_l2[union_act].max().item() > 1e-5
+
+    # Exact R=1 parity with Arm 3 (bidir) when sharing the same saved Round-1 anchor checkpoint
+    anchor_ckpt = save_georecvit_links(model, tmp_path, tag="shared_anchor")
+    cfg_arm3 = GeoRecViTConfig(
+        num_classes=7,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=3,
+        sparse_top_windows=3,
+        bidir_sat_recursion=True,
+        decoder_only_recursion=False,
+    )
+    model_arm3 = GeoRecViT(sam3, dino, cfg_arm3)
+    load_georecvit_links(model_arm3, anchor_ckpt, strict=False)
+    model_arm3.eval()
+    with torch.no_grad():
+        ev_arm3 = model_arm3(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=3)
+    assert torch.allclose(ev["round_logits"][0], ev_arm3["round_logits"][0], atol=1e-6)
+
+
+def test_disable_cspr_ablation(tmp_path: Optional[Path] = None) -> None:
+    if tmp_path is None:
+        with tempfile.TemporaryDirectory() as td:
+            test_disable_cspr_ablation(Path(td))
+            return
+    torch.manual_seed(37)
+    sam3 = _MockSAM3Wrapper(pe_dim=64, d_model=32, grid=12, window_size=4)
+    dino = _MockDINOv3Expert(sat_dim=64, grid=12, patch_grid=6)
+    cfg_off = GeoRecViTConfig(
+        num_classes=7,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=3,
+        sparse_top_windows=3,
+        bidir_sat_recursion=True,
+        disable_cspr=True,
+    )
+    model_off = GeoRecViT(sam3, dino, cfg_off)
+    assert model_off.sparse_refiner is not None
+    assert model_off.sparse_refiner.disable_cspr is True
+    assert model_off.sparse_refiner.cspr_proj is None
+    assert model_off.sparse_refiner.scene_proto_weight is None
+
+    # Ensure prototype affinity computation is NEVER invoked when disable_cspr=True
+    def _forbid_cspr(*args, **kwargs):
+        raise AssertionError("CSPR prototype computation must be skipped when disable_cspr=True")
+
+    model_off.sparse_refiner._compute_scene_prototype_affinity = _forbid_cspr  # type: ignore[method-assign]
+
+    model_off.freeze_round1_anchor()
+    model_off.train()
+    imgs = torch.rand(2, 3, 24, 24)
+    masks = torch.randint(0, 7, (2, 24, 24))
+    prompts = [f"class_{i}" for i in range(7)]
+
+    out = model_off(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=3)
+    crit = MultiRoundSegmentationLoss(ignore_index=255, active_refine_weight=1.5, skip_round1_loss=True)
+    crit(out["round_logits"], masks, active_masks_hi=out["active_masks_hi"])["loss"].backward()
+
+    # Remaining ASPP + prototype delta paths in sparse_refiner still receive gradients cleanly
+    assert model_off.sparse_refiner.proto_weight.grad is not None
+    assert model_off.sparse_refiner.proto_weight.grad.abs().item() > 0
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model_off.sparse_refiner.stem.parameters())
+    assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in model_off.sparse_refiner.delta_cls.parameters())
+
+    # Verify BOTH CSPR paths (ASPP input scene_sim AND logit residual) are strictly disabled:
+    # Compare disable_cspr=True model vs disable_cspr=False model with identical shared weights
+    # and zeroed scene_sim + zeroed scene_proto_weight -> outputs must match identically!
+    ckpt_off = save_georecvit_links(model_off, tmp_path, tag="cspr_off")
+    loaded_strict = load_georecvit_links(model_off, ckpt_off, strict=True, verify_expected_modules=True)
+    assert "sparse_refiner" in loaded_strict
+
+    cfg_on = GeoRecViTConfig(
+        num_classes=7,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=3,
+        sparse_top_windows=3,
+        bidir_sat_recursion=True,
+        disable_cspr=False,
+    )
+    model_on = GeoRecViT(sam3, dino, cfg_on)
+    load_georecvit_links(model_on, ckpt_off, strict=False)
+    assert model_on.sparse_refiner is not None
+    model_off.eval()
+    model_on.eval()
+
+    with torch.no_grad():
+        ev_off = model_off(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=3)
+        ev_on = model_on(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=3)
+    # With CSPR active, R=2/3 outputs differ from CSPR-off
+    assert (ev_on["round_logits"][-1] - ev_off["round_logits"][-1]).abs().max().item() > 1e-5
+
+    # Now manually zero BOTH CSPR paths on model_on -> must match model_off bit-for-bit!
+    with torch.no_grad():
+        assert model_on.sparse_refiner.scene_proto_weight is not None
+        model_on.sparse_refiner.scene_proto_weight.zero_()
+        model_on.sparse_refiner._compute_scene_prototype_affinity = (  # type: ignore[method-assign]
+            lambda fpn_n, sat_ref, prev_probs, entropy_map, disagreement_map: torch.zeros(
+                (fpn_n.shape[0], 7, fpn_n.shape[-2], fpn_n.shape[-1]),
+                device=fpn_n.device,
+                dtype=torch.float32,
+            )
+        )
+        ev_on_zeroed = model_on(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=3)
+    assert torch.allclose(ev_off["round_logits"][-1], ev_on_zeroed["round_logits"][-1], atol=1e-6)
+
+
+def test_checkpoint_verify_expected_modules_and_eval_auto_restore(tmp_path: Optional[Path] = None) -> None:
+    if tmp_path is None:
+        with tempfile.TemporaryDirectory() as td:
+            test_checkpoint_verify_expected_modules_and_eval_auto_restore(Path(td))
+            return
+    import argparse
+    import importlib.util
+
+    torch.manual_seed(41)
+    sam3 = _MockSAM3Wrapper(pe_dim=64, d_model=32, grid=12, window_size=4)
+    dino = _MockDINOv3Expert(sat_dim=64, grid=12, patch_grid=6)
+
+    # Save a checkpoint trained WITHOUT inner_link and WITH decoder_only_recursion & disable_cspr
+    cfg_saved = GeoRecViTConfig(
+        num_classes=7,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=3,
+        sparse_top_windows=3,
+        use_inner_link=False,
+        decoder_only_recursion=True,
+        disable_cspr=True,
+    )
+    model_saved = GeoRecViT(sam3, dino, cfg_saved)
+    ckpt_path = save_georecvit_links(model_saved, tmp_path, tag="no_inner")
+
+    meta = load_georecvit_meta(ckpt_path)
+    assert meta is not None
+    assert meta["config"]["use_inner_link"] is False
+    assert meta["config"]["decoder_only_recursion"] is True
+    assert meta["config"]["disable_cspr"] is True
+    assert "inner_link" not in meta["modules"]
+
+    # Loading into a mismatched model with use_inner_link=True MUST raise when verify_expected_modules=True
+    cfg_mismatch = GeoRecViTConfig(
+        num_classes=7,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=3,
+        sparse_top_windows=3,
+        use_inner_link=True,
+        decoder_only_recursion=True,
+        disable_cspr=True,
+    )
+    model_mismatch = GeoRecViT(sam3, dino, cfg_mismatch)
+    raised = False
+    try:
+        load_georecvit_links(model_mismatch, ckpt_path, strict=False, verify_expected_modules=True)
+    except RuntimeError as exc:
+        raised = True
+        assert "inner_link" in str(exc)
+    assert raised, "Expected RuntimeError when inner_link is missing from checkpoint!"
+
+    # Loading into matching model with verify_expected_modules=True succeeds cleanly
+    model_match = GeoRecViT(sam3, dino, cfg_saved)
+    loaded = load_georecvit_links(model_match, ckpt_path, strict=True, verify_expected_modules=True)
+    assert set(loaded.keys()) == set(model_match.trainable_modules().keys())
+
+    # Verify eval_georecvit.resolve_eval_arch_flags auto-restores from meta & respects CLI overrides
+    eval_script = Path(__file__).resolve().parents[1] / "scripts" / "eval_georecvit.py"
+    spec = importlib.util.spec_from_file_location("_eval_georecvit_mod", str(eval_script))
+    assert spec is not None and spec.loader is not None
+    eval_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(eval_mod)
+
+    args_default = argparse.Namespace(
+        no_inner_link=None,
+        bidir_sat_recursion=None,
+        decoder_only_recursion=None,
+        disable_cspr=None,
+        strict_ckpt_modules=None,
+    )
+    resolved = eval_mod.resolve_eval_arch_flags(args_default, {"use_inner_link": True}, meta)
+    assert resolved["use_inner_link"] is False
+    assert resolved["decoder_only_recursion"] is True
+    assert resolved["bidir_sat_recursion"] is False
+    assert resolved["disable_cspr"] is True
+    assert resolved["strict_ckpt_modules"] is True
+
+    # Missing meta defaults strict_ckpt_modules to False and falls back to YAML config
+    assert load_georecvit_meta(tmp_path / "nonexistent.pt") is None
+    resolved_nometa = eval_mod.resolve_eval_arch_flags(args_default, {"use_inner_link": True}, None)
+    assert resolved_nometa["use_inner_link"] is True
+    assert resolved_nometa["strict_ckpt_modules"] is False
+
+
+def test_split_train_dev_dataset_and_full_id_manifest() -> None:
+    class _DummyAugDS:
+        def __init__(self, n: int, prefix: str) -> None:
+            self.sample_ids = [f"{prefix}:{i}" for i in range(n)]
+            self.sample_indices = list(range(n))
+            self.augment = True
+
+        def __len__(self) -> int:
+            return len(self.sample_ids)
+
+        def __getitem__(self, idx: int) -> Dict[str, object]:
+            return {"sample_id": self.sample_ids[idx], "augment_used": self.augment}
+
+    full_train = _DummyAugDS(50, "train")
+    official_val = _DummyAugDS(20, "val")
+
+    tr_sub, dev_sub = split_train_dev_dataset(full_train, dev_fraction=0.20, seed=42)
+    assert len(tr_sub) == 40 and len(dev_sub) == 10
+    assert len(set(tr_sub.sample_ids) & set(dev_sub.sample_ids)) == 0
+    assert set(tr_sub.sample_ids) | set(dev_sub.sample_ids) == set(full_train.sample_ids)
+    assert len(tr_sub.sample_indices) == 40 and len(dev_sub.sample_indices) == 10
+    # Dev subset disables random augmentation without mutating train subset
+    assert tr_sub[0]["augment_used"] is True
+    assert dev_sub[0]["augment_used"] is False
+    assert full_train.augment is True
+
+    # Deterministic across repeated calls with same seed, distinct with different seed
+    tr_sub2, dev_sub2 = split_train_dev_dataset(full_train, dev_fraction=0.20, seed=42)
+    assert tr_sub.sample_ids == tr_sub2.sample_ids and dev_sub.sample_ids == dev_sub2.sample_ids
+    _, dev_sub_other = split_train_dev_dataset(full_train, dev_fraction=0.20, seed=123)
+    assert dev_sub.sample_ids != dev_sub_other.sample_ids
+
+    # summarize_dataset stores full sample_ids by default (and omits when include_all_ids=False)
+    s_full = summarize_dataset(tr_sub, include_all_ids=True)
+    assert s_full["num_samples"] == 40 and s_full["sample_ids"] == tr_sub.sample_ids
+    s_compact = summarize_dataset(tr_sub, include_all_ids=False)
+    assert "sample_ids" not in s_compact and s_compact["ids_sha256"] == s_full["ids_sha256"]
+
+    # build_dataset_manifest stores full IDs and asserts zero train/dev/val overlap
+    manifest = build_dataset_manifest(
+        tr_sub, official_val, dev_ds=dev_sub, assert_no_overlap=True, include_all_ids=True
+    )
+    assert manifest["train_samples"] == 40
+    assert manifest["dev_samples"] == 10
+    assert manifest["val_samples"] == 20
+    assert manifest["train_val_overlap_count"] == 0
+    assert manifest["train_dev_overlap_count"] == 0
+    assert manifest["dev_val_overlap_count"] == 0
+    assert manifest["train_sample_ids"] == tr_sub.sample_ids
+    assert manifest["dev_sample_ids"] == dev_sub.sample_ids
+    assert manifest["val_sample_ids"] == official_val.sample_ids
+
+
+def test_per_tile_confusion_matrix_matches_global_meter() -> None:
+    torch.manual_seed(99)
+    num_classes = 7
+    ignore_index = 255
+    class_names = [f"c{i}" for i in range(num_classes)]
+
+    global_meter = SegmentationMeter(num_classes, class_names, ignore_index)
+    bnd_meter = SegmentationMeter(num_classes, class_names, ignore_index)
+    per_tile_cms: List[List[List[int]]] = []
+    per_tile_bnd_cms: List[List[List[int]]] = []
+
+    for _ in range(5):
+        pred = torch.randint(0, num_classes, (1, 24, 24))
+        target = torch.randint(0, num_classes, (1, 24, 24))
+        target[:, :3, :3] = ignore_index
+        bmask = extract_boundary_mask(target, ignore_index=ignore_index, radius=4)
+        btarget = torch.where(bmask, target, torch.full_like(target, ignore_index))
+
+        global_meter.update(pred, target)
+        bnd_meter.update(pred, btarget)
+        per_tile_cms.append(compute_confusion_matrix(pred[0], target[0], num_classes, ignore_index))
+        per_tile_bnd_cms.append(compute_confusion_matrix(pred[0], btarget[0], num_classes, ignore_index))
+
+    summed_cm = torch.tensor(per_tile_cms, dtype=torch.int64).sum(dim=0)
+    summed_bnd_cm = torch.tensor(per_tile_bnd_cms, dtype=torch.int64).sum(dim=0)
+    assert torch.equal(summed_cm, global_meter.conf_mat)
+    assert torch.equal(summed_bnd_cm, bnd_meter.conf_mat)
+
+    from_tiles = metrics_from_confusion_matrix(summed_cm, class_names)
+    from_meter = global_meter.compute()
+    assert from_tiles == from_meter, f"Mismatch: {from_tiles} vs {from_meter}"
+
+    bnd_from_tiles = metrics_from_confusion_matrix(summed_bnd_cm, class_names)
+    bnd_from_meter = bnd_meter.compute()
+    assert bnd_from_tiles == bnd_from_meter, f"Boundary mismatch: {bnd_from_tiles} vs {bnd_from_meter}"
+
+
 def _run_all_tests() -> int:
     tests = [
         test_sparse_window_gather_scatter_exact,
@@ -734,6 +1141,11 @@ def _run_all_tests() -> int:
         test_sam2_576d_4x4_window_routing_and_zero_native_drift,
         test_loveda_missing_train_raises_without_fallback,
         test_repro_manifest_and_per_image_miou,
+        test_decoder_only_recursion_and_frozen_anchor,
+        test_disable_cspr_ablation,
+        test_checkpoint_verify_expected_modules_and_eval_auto_restore,
+        test_split_train_dev_dataset_and_full_id_manifest,
+        test_per_tile_confusion_matrix_matches_global_meter,
     ]
     failed = 0
     for fn in tests:

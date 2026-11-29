@@ -31,3 +31,4 @@ runs/
 .DS_Store
 .env
 *.local
+checkpoints_track_b/

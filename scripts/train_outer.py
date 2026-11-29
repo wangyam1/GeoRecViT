@@ -10,6 +10,7 @@ Supports controlled experiment modes via CLI flags so all baselines share identi
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
 import random
@@ -33,10 +34,12 @@ from georecvit.models import (
 from georecvit.utils import (
     SegmentationMeter,
     build_dataset_manifest,
+    compute_confusion_matrix,
     compute_per_image_miou,
     extract_boundary_mask,
     load_georecvit_links,
     save_georecvit_links,
+    split_train_dev_dataset,
 )
 
 
@@ -57,14 +60,19 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--boundary_weight", type=float, default=0.5)
     p.add_argument("--cache_dir", type=str, default="/content/georecvit_cache/datasets")
     p.add_argument("--save_dir", type=str, default="/content/georecvit_cache/checkpoints/outer")
+    p.add_argument("--output_json", type=str, default="", help="Optional explicit path for structured summary JSON (e.g. results/track_b/...)")
     p.add_argument("--num_rounds", type=int, default=None)
     p.add_argument("--top_m_windows", type=int, default=None)
     p.add_argument("--no_dinov3", action="store_true")
     p.add_argument("--bidir_sat_recursion", action="store_true", help="Enable full bidirectional A<->B recursion re-entering frozen DINOv3-SAT late layers")
+    p.add_argument("--decoder_only_recursion", action="store_true", help="Arm 1 ablation: skip late-ViT re-entry on r>=2 and run only router + sparse_refiner on cached R1 features")
+    p.add_argument("--disable_cspr", action="store_true", help="Ablate CSPR (zero scene_sim ASPP input and omit scene_proto_weight logit residual)")
     p.add_argument("--dinov3_split_layer", type=int, default=18, help="Split layer index for DINOv3 late recursion (out of 24)")
     p.add_argument("--no_detr", action="store_true")
     p.add_argument("--detr_every_round", action="store_true", help="Run full SAM 3 DETR on every round (slower)")
     p.add_argument("--no_inner_link", action="store_true")
+    p.add_argument("--dev_val_fraction", type=float, default=0.0, help="If >0 (e.g. 0.10), hold out deterministic internal dev split from train for best.pt selection and evaluate official val ONCE at end")
+    p.add_argument("--dev_split_seed", type=int, default=None, help="Optional fixed seed for train/dev split (defaults to --seed)")
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--batch_size", type=int, default=None)
     p.add_argument("--grad_accum", type=int, default=None)
@@ -97,6 +105,8 @@ def evaluate(
     use_amp: bool,
     num_rounds: int,
     top_m_windows: int,
+    desc_prefix: str = "Val",
+    collect_cm: bool = True,
 ) -> dict:
     model.eval()
     meters = [SegmentationMeter(len(class_names), class_names, ignore_index) for _ in range(num_rounds)]
@@ -108,11 +118,19 @@ def evaluate(
     )
     per_img_miou = {f"R={r + 1}": [] for r in range(num_rounds)}
     per_img_bnd_miou = {f"R={r + 1}": [] for r in range(num_rounds)}
+    per_tile_cm = {f"R={r + 1}": [] for r in range(num_rounds)}
+    per_tile_bnd_cm = {f"R={r + 1}": [] for r in range(num_rounds)}
+    sample_ids: list[str] = []
     t_total = 0.0
     n_img = 0
-    for batch in tqdm(val_loader, desc=f"Val(R={num_rounds},M={top_m_windows})", leave=False):
+    for batch in tqdm(val_loader, desc=f"{desc_prefix}(R={num_rounds},M={top_m_windows})", leave=False):
         images = batch["image"].to(device, non_blocking=True)
         masks = batch["mask"].to(device, non_blocking=True)
+        batch_ids = batch.get("sample_id")
+        if batch_ids is not None:
+            sample_ids.extend(str(s) for s in batch_ids)
+        else:
+            sample_ids.extend(str(n_img + b) for b in range(images.shape[0]))
         if device.type == "cuda":
             torch.cuda.synchronize()
         t0 = time.perf_counter()
@@ -152,22 +170,34 @@ def evaluate(
                 per_img_bnd_miou[rk].append(
                     compute_per_image_miou(pred[b], boundary_targets[b], len(class_names), ignore_index)
                 )
+                if collect_cm:
+                    per_tile_cm[rk].append(
+                        compute_confusion_matrix(pred[b], masks[b], len(class_names), ignore_index)
+                    )
+                    per_tile_bnd_cm[rk].append(
+                        compute_confusion_matrix(pred[b], boundary_targets[b], len(class_names), ignore_index)
+                    )
 
     per_round = [m.compute() for m in meters]
     boundary_per_round_miou = [m.compute()["mIoU"] for m in boundary_meters]
     active_per_round_miou = (
         [m.compute()["mIoU"] for m in active_meters] if active_meters is not None else []
     )
-    return {
+    res = {
         "final": per_round[-1],
         "per_round_mIoU": [r["mIoU"] for r in per_round],
         "boundary_per_round_mIoU": boundary_per_round_miou,
         "active_window_per_round_mIoU": active_per_round_miou,
+        "sample_ids": sample_ids,
         "per_image_by_round_mIoU": per_img_miou,
         "per_image_by_round_bnd_mIoU": per_img_bnd_miou,
         "avg_val_latency_ms": round(1000.0 * t_total / max(n_img, 1), 2),
         "per_round": per_round,
     }
+    if collect_cm:
+        res["per_tile_cm"] = per_tile_cm
+        res["per_tile_bnd_cm"] = per_tile_bnd_cm
+    return res
 
 
 def main() -> None:
@@ -247,8 +277,10 @@ def main() -> None:
         use_dinov3=use_dinov3,
         use_inner_link=(not args.no_inner_link) and bool(m_cfg.get("use_inner_link", True)),
         use_feedback_loop=(num_rounds > 1) and bool(m_cfg.get("use_feedback_loop", True)),
-        bidir_sat_recursion=bool(args.bidir_sat_recursion),
+        bidir_sat_recursion=bool(args.bidir_sat_recursion) and (not args.decoder_only_recursion),
         anchor_perturb_prob=float(args.anchor_perturb_prob),
+        decoder_only_recursion=bool(args.decoder_only_recursion),
+        disable_cspr=bool(args.disable_cspr),
     )
     model = GeoRecViT(sam3_wrapper, dinov3, model_cfg).to(device)
     if args.inner_ckpt:
@@ -257,6 +289,18 @@ def main() -> None:
     if args.anchor_ckpt:
         loaded = load_georecvit_links(model, args.anchor_ckpt, strict=False)
         print(f"[outer] Loaded Stage 2a anchor from {args.anchor_ckpt}: {list(loaded.keys())}", flush=True)
+        if args.freeze_round1_anchor:
+            expected_anchor = [
+                n for n in ("sat_outer_link", "inner_link", "readout")
+                if getattr(model, n, None) is not None
+            ]
+            missing_anchor = [n for n in expected_anchor if n not in loaded]
+            if missing_anchor:
+                raise RuntimeError(
+                    f"Anchor checkpoint '{args.anchor_ckpt}' is missing Round-1 anchor module(s) "
+                    f"{missing_anchor} required by the current model (e.g., check --no_inner_link). "
+                    "Refusing to freeze randomly initialized anchor weights."
+                )
     if args.freeze_round1_anchor:
         model.freeze_round1_anchor()
         print("[outer] Froze Round-1 anchor (sat_outer_link, inner_link, readout) for Stage 2b recursion!", flush=True)
@@ -265,19 +309,40 @@ def main() -> None:
     print(f"[outer] Model config: {model_cfg}", flush=True)
     print(f"[outer] Params: {param_info}", flush=True)
 
-    train_ds, val_ds = build_rs_datasets(
+    full_train_ds, official_val_ds = build_rs_datasets(
         cfg,
         cache_dir=args.cache_dir,
         max_train_samples=(args.max_train_samples if args.max_train_samples > 0 else None),
         max_val_samples=(args.max_val_samples if args.max_val_samples > 0 else None),
     )
+    dev_ds = None
+    if args.dev_val_fraction > 0.0:
+        dev_seed = args.seed if args.dev_split_seed is None else int(args.dev_split_seed)
+        train_ds, dev_ds = split_train_dev_dataset(
+            full_train_ds,
+            dev_fraction=args.dev_val_fraction,
+            seed=dev_seed,
+        )
+        select_ds = dev_ds
+        select_split = "internal_dev"
+        print(
+            f"[outer] Internal dev split active (frac={args.dev_val_fraction}, seed={dev_seed}): "
+            f"train={len(train_ds)}, dev={len(dev_ds)}, official_val={len(official_val_ds)}",
+            flush=True,
+        )
+    else:
+        train_ds = full_train_ds
+        select_ds = official_val_ds
+        select_split = "official_val"
+
     num_windows = (
         (sam3_wrapper.grid_hw[0] // sam3_wrapper.window_size)
         * (sam3_wrapper.grid_hw[1] // sam3_wrapper.window_size)
     )
     manifest = build_dataset_manifest(
         train_ds,
-        val_ds,
+        official_val_ds,
+        dev_ds=dev_ds,
         extra={
             "dataset": ds_cfg["name"],
             "expert_a": args.expert_a,
@@ -285,16 +350,26 @@ def main() -> None:
             "num_rounds": num_rounds,
             "top_m_windows": top_m,
             "num_windows": num_windows,
+            "selection_split": select_split,
+            "dev_val_fraction": float(args.dev_val_fraction),
+            "model_config": asdict(model_cfg),
             "params": param_info,
             "seed": args.seed,
             "args": vars(args),
         },
         assert_no_overlap=True,
+        include_all_ids=True,
     )
     train_loader = DataLoader(
-        train_ds, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=2,
+        pin_memory=True,
+        drop_last=(len(train_ds) >= batch_size),
     )
-    val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
+    select_loader = DataLoader(select_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
+    official_val_loader = DataLoader(official_val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
 
     criterion = MultiRoundSegmentationLoss(
         ignore_index=int(ds_cfg.get("ignore_index", 255)),
@@ -341,6 +416,7 @@ def main() -> None:
     save_dir.mkdir(parents=True, exist_ok=True)
     best_miou = -1.0
     best_epoch = 0
+    best_eval_res: dict | None = None
     best_per_image_miou: dict = {}
     best_per_image_bnd_miou: dict = {}
     history = []
@@ -383,12 +459,23 @@ def main() -> None:
                 scheduler.step()
 
         val_res = evaluate(
-            model, val_loader, class_prompts, class_names, ignore_index,
-            device, amp_dtype, use_amp, num_rounds, top_m
+            model,
+            select_loader,
+            class_prompts,
+            class_names,
+            ignore_index,
+            device,
+            amp_dtype,
+            use_amp,
+            num_rounds,
+            top_m,
+            desc_prefix=("Dev" if dev_ds is not None else "Val"),
+            collect_cm=(dev_ds is None),
         )
         cur_miou = float(val_res["final"]["mIoU"])
         rec = {
             "epoch": ep,
+            "selection_split": select_split,
             "train_loss": round(loss_acc / max(steps, 1), 4),
             "val_mIoU": cur_miou,
             "val_per_round_mIoU": val_res["per_round_mIoU"],
@@ -401,9 +488,10 @@ def main() -> None:
             "elapsed_sec": round(time.time() - t0, 1),
         }
         history.append(rec)
+        split_tag = "dev_mIoU" if dev_ds is not None else "val_mIoU"
         print(
             f"[outer] ep={ep}/{epochs} loss={rec['train_loss']:.4f} "
-            f"val_mIoU={cur_miou:.2f} rounds={rec['val_per_round_mIoU']} "
+            f"{split_tag}={cur_miou:.2f} rounds={rec['val_per_round_mIoU']} "
             f"bnd={rec['boundary_per_round_mIoU']} "
             f"active_win={rec['active_window_per_round_mIoU']} ms={rec['avg_val_latency_ms']}",
             flush=True,
@@ -412,6 +500,7 @@ def main() -> None:
         if cur_miou > best_miou:
             best_miou = cur_miou
             best_epoch = ep
+            best_eval_res = val_res
             best_per_image_miou = val_res["per_image_by_round_mIoU"]
             best_per_image_bnd_miou = val_res["per_image_by_round_bnd_mIoU"]
             save_georecvit_links(model, save_dir, tag="best", extra_meta=rec)
@@ -428,7 +517,97 @@ def main() -> None:
         with open(save_dir / "train_manifest.json", "w", encoding="utf-8") as f:
             json.dump(manifest_out, f, indent=2)
 
-    print(f"[outer] Done! Best val mIoU = {best_miou:.2f}%", flush=True)
+    final_official_val = best_eval_res
+    if dev_ds is not None:
+        best_ckpt = save_dir / "georecvit_links_best.pt"
+        load_georecvit_links(model, best_ckpt, strict=False, verify_expected_modules=True)
+        final_official_val = evaluate(
+            model,
+            official_val_loader,
+            class_prompts,
+            class_names,
+            ignore_index,
+            device,
+            amp_dtype,
+            use_amp,
+            num_rounds,
+            top_m,
+            desc_prefix="OfficialVal",
+            collect_cm=True,
+        )
+        print(
+            f"[outer] LOCKED BEST (ep={best_epoch}, dev={best_miou:.2f}%) -> "
+            f"OFFICIAL VAL ({len(official_val_ds)} imgs): "
+            f"mIoU={final_official_val['final']['mIoU']:.2f} "
+            f"rounds={final_official_val['per_round_mIoU']} "
+            f"bnd={final_official_val['boundary_per_round_mIoU']} "
+            f"active_win={final_official_val['active_window_per_round_mIoU']} "
+            f"ms={final_official_val['avg_val_latency_ms']}",
+            flush=True,
+        )
+
+    assert final_official_val is not None
+    summary = {
+        "dataset": ds_cfg["name"],
+        "expert_a": args.expert_a,
+        "precision": args.precision,
+        "seed": args.seed,
+        "selection_split": select_split,
+        "dev_val_fraction": float(args.dev_val_fraction),
+        "model_config": asdict(model_cfg),
+        "params": param_info,
+        "best_epoch": best_epoch,
+        "best_selection_mIoU": best_miou,
+        "best_val_mIoU": float(final_official_val["final"]["mIoU"]),
+        "checkpoint_best": str(save_dir / "georecvit_links_best.pt"),
+        "manifest": manifest,
+        "history": history,
+        "final_official_val": final_official_val,
+        "val_sample_ids": final_official_val.get("sample_ids", []),
+        "per_tile_cm": final_official_val.get("per_tile_cm", {}),
+        "per_tile_bnd_cm": final_official_val.get("per_tile_bnd_cm", {}),
+    }
+    if dev_ds is not None:
+        summary["dev_history"] = history
+        summary["best_dev_mIoU"] = best_miou
+
+    manifest_final = {
+        **manifest,
+        "best_epoch": best_epoch,
+        "best_selection_mIoU": best_miou,
+        "best_val_mIoU": float(final_official_val["final"]["mIoU"]),
+        "per_image_by_round_mIoU": final_official_val["per_image_by_round_mIoU"],
+        "per_image_by_round_bnd_mIoU": final_official_val["per_image_by_round_bnd_mIoU"],
+        "val_sample_ids": final_official_val.get("sample_ids", []),
+        "per_tile_cm": final_official_val.get("per_tile_cm", {}),
+        "per_tile_bnd_cm": final_official_val.get("per_tile_bnd_cm", {}),
+    }
+    if dev_ds is not None:
+        manifest_final["best_dev_mIoU"] = best_miou
+        manifest_final["final_official_val_summary"] = {
+            "final": final_official_val["final"],
+            "per_round_mIoU": final_official_val["per_round_mIoU"],
+            "boundary_per_round_mIoU": final_official_val["boundary_per_round_mIoU"],
+            "active_window_per_round_mIoU": final_official_val["active_window_per_round_mIoU"],
+            "avg_val_latency_ms": final_official_val["avg_val_latency_ms"],
+        }
+    with open(save_dir / "train_manifest.json", "w", encoding="utf-8") as f:
+        json.dump(manifest_final, f, indent=2)
+    with open(save_dir / "train_summary.json", "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    if args.output_json:
+        out_p = Path(args.output_json)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        with open(out_p, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        print(f"[outer] Saved summary JSON to {out_p}", flush=True)
+
+    print(
+        f"[outer] Done! Best {select_split} mIoU = {best_miou:.2f}% | "
+        f"Official val mIoU = {final_official_val['final']['mIoU']:.2f}%",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

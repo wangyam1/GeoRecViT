@@ -36,14 +36,33 @@ def save_georecvit_links(
     return ckpt_path
 
 
+def load_georecvit_meta(ckpt_path: str | Path) -> Optional[Dict[str, Any]]:
+    """Read sibling `georecvit_links_*.json` metadata for a checkpoint if present."""
+    meta_path = Path(ckpt_path).with_suffix(".json")
+    if not meta_path.is_file():
+        return None
+    with open(meta_path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 def load_georecvit_links(
     model: Any,
     ckpt_path: str | Path,
     strict: bool = False,
+    verify_expected_modules: bool = False,
 ) -> Dict[str, Any]:
     state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    loaded = {}
     mods = model.trainable_modules()
+    missing_modules = [name for name in mods.keys() if name not in state]
+    if verify_expected_modules and missing_modules:
+        raise RuntimeError(
+            f"Checkpoint '{ckpt_path}' is missing active trainable module(s) required by "
+            f"the constructed model: {missing_modules}. Checkpoint contains: "
+            f"{sorted(state.keys())}; model expects: {sorted(mods.keys())}. "
+            "Verify architecture flags (use_inner_link, bidir_sat_recursion, "
+            "decoder_only_recursion, disable_cspr) to avoid silent random initialization."
+        )
+    loaded = {}
     for name, mod in mods.items():
         if name in state:
             res = mod.load_state_dict(state[name], strict=strict)

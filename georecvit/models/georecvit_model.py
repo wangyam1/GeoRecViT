@@ -49,6 +49,8 @@ class GeoRecViTConfig:
     use_feedback_loop: bool = True
     bidir_sat_recursion: bool = False
     anchor_perturb_prob: float = 0.0
+    decoder_only_recursion: bool = False
+    disable_cspr: bool = False
 
 
 class MultiScaleFPNFusion(nn.Module):
@@ -218,8 +220,11 @@ class SparseResidualRefinementHead(nn.Module):
         proto_dim: int = 256,
         cspr_dim: int = 128,
         max_rounds: int = 6,
+        disable_cspr: bool = False,
     ) -> None:
         super().__init__()
+        self.num_classes = int(num_classes)
+        self.disable_cspr = bool(disable_cspr)
         self.fpn_norm = nn.GroupNorm(8, fpn_dim)
         self.delta_norm = nn.GroupNorm(8, fpn_dim)
         self.sat_refine_proj = nn.Sequential(
@@ -228,10 +233,14 @@ class SparseResidualRefinementHead(nn.Module):
             nn.GELU(),
         )
         # Confidence-Anchored Scene Prototype Refinement (CSPR) descriptor projection
-        self.cspr_proj = nn.Sequential(
-            nn.Conv2d(fpn_dim * 2, cspr_dim, kernel_size=1, bias=False),
-            nn.GroupNorm(8, cspr_dim),
-            nn.GELU(),
+        self.cspr_proj: Optional[nn.Module] = (
+            None
+            if self.disable_cspr
+            else nn.Sequential(
+                nn.Conv2d(fpn_dim * 2, cspr_dim, kernel_size=1, bias=False),
+                nn.GroupNorm(8, cspr_dim),
+                nn.GELU(),
+            )
         )
 
         # Multi-scale dilated ASPP refiner over FPN + dFPN + SAT_ref + probs + scene_sim + U
@@ -272,7 +281,9 @@ class SparseResidualRefinementHead(nn.Module):
         nn.init.normal_(self.delta_cls.weight, std=0.01)
         nn.init.zeros_(self.delta_cls.bias)
         self.proto_weight = nn.Parameter(torch.tensor(0.35))
-        self.scene_proto_weight = nn.Parameter(torch.tensor(0.5))
+        self.scene_proto_weight: Optional[nn.Parameter] = (
+            None if self.disable_cspr else nn.Parameter(torch.tensor(0.5))
+        )
         self.round_scales = nn.Parameter(torch.full((max_rounds,), 0.5))
 
     def _compute_scene_prototype_affinity(
@@ -284,6 +295,7 @@ class SparseResidualRefinementHead(nn.Module):
         disagreement_map: torch.Tensor,
     ) -> torch.Tensor:
         """Compute CSPR in-scene confident class prototype affinity `[B, C, H, W]`."""
+        assert self.cspr_proj is not None, "CSPR prototype computation invoked while disable_cspr=True"
         desc = self.cspr_proj(torch.cat([fpn_n, sat_ref], dim=1))  # [B, D, H, W]
         lo_hw = entropy_map.shape[-2:]
         desc_lo = F.interpolate(desc.float(), size=lo_hw, mode="bilinear", align_corners=False)
@@ -328,13 +340,20 @@ class SparseResidualRefinementHead(nn.Module):
         else:
             sat_ref = sat_up.to(fpn_n.dtype)
 
-        scene_sim = self._compute_scene_prototype_affinity(
-            fpn_n=fpn_n,
-            sat_ref=sat_ref,
-            prev_probs=prev_probs,
-            entropy_map=entropy_map,
-            disagreement_map=disagreement_map,
-        )
+        if self.disable_cspr:
+            scene_sim = torch.zeros(
+                (fpn_n.shape[0], self.num_classes, H, W),
+                device=fpn_n.device,
+                dtype=torch.float32,
+            )
+        else:
+            scene_sim = self._compute_scene_prototype_affinity(
+                fpn_n=fpn_n,
+                sat_ref=sat_ref,
+                prev_probs=prev_probs,
+                entropy_map=entropy_map,
+                disagreement_map=disagreement_map,
+            )
 
         ent_hi = F.interpolate(entropy_map.to(fpn_n.dtype), size=(H, W), mode="bilinear", align_corners=False)
         dis_hi = F.interpolate(disagreement_map.to(fpn_n.dtype), size=(H, W), mode="bilinear", align_corners=False)
@@ -361,11 +380,14 @@ class SparseResidualRefinementHead(nn.Module):
         proto = F.normalize(class_prototypes.float().to(device=h.device), dim=-1, eps=1e-6)
         delta_proto = torch.einsum("bchw,kc->bkhw", vis_emb, proto) * self.proto_weight.float()
         delta_cls = self.delta_cls(h).float()
-        delta_scene = self.scene_proto_weight.float() * scene_sim
 
         r_idx = min(max(round_idx, 0), self.round_scales.shape[0] - 1)
         scale = self.round_scales[r_idx].float()
-        delta_logits = scale * (delta_cls + delta_proto + delta_scene)
+        if self.disable_cspr or self.scene_proto_weight is None:
+            delta_logits = scale * (delta_cls + delta_proto)
+        else:
+            delta_scene = self.scene_proto_weight.float() * scene_sim
+            delta_logits = scale * (delta_cls + delta_proto + delta_scene)
         return prev_logits.float() + delta_logits * mask_hi
 
 
@@ -398,13 +420,14 @@ class GeoRecViT(nn.Module):
         )
 
         # 2. Feedback OuterLink: SAM 3 Decoder/Seg Critic -> PE-ViT (256+C+2 -> 1024)
+        # Omitted in `decoder_only_recursion=True` (Arm 1: no late-ViT re-entry).
         self.feedback_outer_link = (
             FeedbackEncoderLink(
                 num_classes=config.num_classes,
                 context_dim=config.decoder_dim,
                 out_dim=config.pe_dim,
             )
-            if config.use_feedback_loop
+            if (config.use_feedback_loop and not config.decoder_only_recursion)
             else None
         )
 
@@ -438,15 +461,22 @@ class GeoRecViT(nn.Module):
                 fpn_dim=config.decoder_dim,
                 sat_dim=config.sat_dim,
                 proto_dim=config.decoder_dim,
+                disable_cspr=config.disable_cspr,
             )
-            if config.use_feedback_loop
+            if (config.use_feedback_loop or config.decoder_only_recursion)
             else None
         )
 
         # 7. Bidirectional Multi-Agent Communication Links (A -> B, B -> B, and recursive B -> A delta)
         # Re-enters frozen DINOv3-SAT late layers [18:24] inside uncertain windows so BOTH
         # SAM 3 (Expert A) and DINOv3-SAT (Expert B) communicate bidirectionally across rounds!
-        use_bidir = bool(config.bidir_sat_recursion and config.use_dinov3 and config.use_feedback_loop)
+        # Disabled in `decoder_only_recursion=True` (Arm 1: decoder-only refiner control).
+        use_bidir = bool(
+            config.bidir_sat_recursion
+            and config.use_dinov3
+            and config.use_feedback_loop
+            and not config.decoder_only_recursion
+        )
         if use_bidir:
             self.pe_to_sat_outer_link = SpatialOuterLink(
                 in_dim=config.pe_dim,
@@ -616,7 +646,8 @@ class GeoRecViT(nn.Module):
         # Step 0 (Cached ONCE per image): frozen PE-ViT early trunk + frozen DINOv3-SAT + text prompts
         f_pe_mid = self.sam3_wrapper.forward_early_vit(images_01)  # [B, 72, 72, 1024]
         use_bidir = (
-            self.pe_to_sat_outer_link is not None
+            (not self.cfg.decoder_only_recursion)
+            and self.pe_to_sat_outer_link is not None
             and self.dinov3_expert is not None
             and R > 1
             and hasattr(self.dinov3_expert, "forward_early")
@@ -704,6 +735,7 @@ class GeoRecViT(nn.Module):
                     late_out = self.sam3_wrapper.forward_late_vit(x_in)
                     fpn_feats, fpn_pos = self.sam3_wrapper.forward_neck(late_out.vit_out)
                 active_ratios.append(1.0)
+                prev_pre_global = late_out.pre_global
             else:
                 assert prev_probs is not None and prev_decode is not None
                 routing = self.router(
@@ -716,82 +748,86 @@ class GeoRecViT(nn.Module):
                 routing_history.append(routing)
                 active_ratios.append(routing.active_ratio)
 
-                # Bidirectional Step 1 (A -> B + B -> B): SAM 3 geometry & critic state enter
-                # frozen DINOv3-SAT late blocks [18:24] to refine high-rank satellite features!
-                if (
-                    use_bidir
-                    and sat_early is not None
-                    and self.pe_to_sat_outer_link is not None
-                    and self.sat_feedback_link is not None
-                    and self.sat_inner_link is not None
-                    and self.sat_to_pe_delta_link is not None
-                    and cur_sat is not None
-                ):
-                    a2b_72 = self.pe_to_sat_outer_link(prev_pre_global, apply_gate=True)
-                    b2b_72 = self.sat_feedback_link(
-                        probs=prev_probs,
-                        entropy=routing.entropy_map,
-                        disagreement=routing.disagreement_map,
-                        decoder_context=prev_decode.decoder_context,
-                        round_idx=r,
-                    )
-                    sat_msg_72 = (a2b_72 + b2b_72) * routing.active_mask
-                    sat_msg_lo = F.interpolate(
-                        sat_msg_72.permute(0, 3, 1, 2).float(),
-                        size=(sat_early.h_p, sat_early.w_p),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1)
-                    mask_lo = F.interpolate(
-                        routing.active_mask.permute(0, 3, 1, 2).float(),
-                        size=(sat_early.h_p, sat_early.w_p),
-                        mode="bilinear",
-                        align_corners=False,
-                    ).permute(0, 2, 3, 1)
-                    base_sat_mid = sat_early.spatial_mid.float()
-                    aligned_sat_delta = (
-                        self.sat_inner_link(base_sat_mid + sat_msg_lo) - base_sat_mid
-                    ) * mask_lo
-                    cur_sat_delta = (
-                        aligned_sat_delta
-                        if cur_sat_delta is None
-                        else (cur_sat_delta + aligned_sat_delta)
-                    )
-                    new_sat = self.dinov3_expert.forward_late(
-                        sat_early, spatial_delta=cur_sat_delta
-                    ).to(dtype=f_pe_mid.dtype)
-                    delta_sat = new_sat - cur_sat
-                    cur_sat = new_sat
-                    # Bidirectional Step 2 (B -> A recursive return): feed refined satellite
-                    # differential back into SAM 3's active uncertain windows!
-                    b2a_delta = self.sat_to_pe_delta_link(delta_sat, apply_gate=True)
-                    cur_mid = cur_mid + b2a_delta * routing.active_mask
+                if not self.cfg.decoder_only_recursion:
+                    # Bidirectional Step 1 (A -> B + B -> B): SAM 3 geometry & critic state enter
+                    # frozen DINOv3-SAT late blocks [18:24] to refine high-rank satellite features!
+                    if (
+                        use_bidir
+                        and sat_early is not None
+                        and self.pe_to_sat_outer_link is not None
+                        and self.sat_feedback_link is not None
+                        and self.sat_inner_link is not None
+                        and self.sat_to_pe_delta_link is not None
+                        and cur_sat is not None
+                    ):
+                        a2b_72 = self.pe_to_sat_outer_link(prev_pre_global, apply_gate=True)
+                        b2b_72 = self.sat_feedback_link(
+                            probs=prev_probs,
+                            entropy=routing.entropy_map,
+                            disagreement=routing.disagreement_map,
+                            decoder_context=prev_decode.decoder_context,
+                            round_idx=r,
+                        )
+                        sat_msg_72 = (a2b_72 + b2b_72) * routing.active_mask
+                        sat_msg_lo = F.interpolate(
+                            sat_msg_72.permute(0, 3, 1, 2).float(),
+                            size=(sat_early.h_p, sat_early.w_p),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).permute(0, 2, 3, 1)
+                        mask_lo = F.interpolate(
+                            routing.active_mask.permute(0, 3, 1, 2).float(),
+                            size=(sat_early.h_p, sat_early.w_p),
+                            mode="bilinear",
+                            align_corners=False,
+                        ).permute(0, 2, 3, 1)
+                        base_sat_mid = sat_early.spatial_mid.float()
+                        aligned_sat_delta = (
+                            self.sat_inner_link(base_sat_mid + sat_msg_lo) - base_sat_mid
+                        ) * mask_lo
+                        cur_sat_delta = (
+                            aligned_sat_delta
+                            if cur_sat_delta is None
+                            else (cur_sat_delta + aligned_sat_delta)
+                        )
+                        new_sat = self.dinov3_expert.forward_late(
+                            sat_early, spatial_delta=cur_sat_delta
+                        ).to(dtype=f_pe_mid.dtype)
+                        delta_sat = new_sat - cur_sat
+                        cur_sat = new_sat
+                        # Bidirectional Step 2 (B -> A recursive return): feed refined satellite
+                        # differential back into SAM 3's active uncertain windows!
+                        b2a_delta = self.sat_to_pe_delta_link(delta_sat, apply_gate=True)
+                        cur_mid = cur_mid + b2a_delta * routing.active_mask
 
-                if self.feedback_outer_link is not None:
-                    fb_tokens = self.feedback_outer_link(
-                        probs=prev_probs,
-                        entropy=routing.entropy_map,
-                        disagreement=routing.disagreement_map,
-                        decoder_context=prev_decode.decoder_context,
-                        round_idx=r,
+                    if self.feedback_outer_link is not None:
+                        fb_tokens = self.feedback_outer_link(
+                            probs=prev_probs,
+                            entropy=routing.entropy_map,
+                            disagreement=routing.disagreement_map,
+                            decoder_context=prev_decode.decoder_context,
+                            round_idx=r,
+                        )
+                        # Accumulate top-down latent feedback strictly inside active uncertain windows
+                        cur_mid = cur_mid + fb_tokens * routing.active_mask
+
+                    x_in = self.inner_link(cur_mid) if self.inner_link is not None else cur_mid
+                    late_out = self.sam3_wrapper.forward_late_vit(
+                        x_mid=x_in,
+                        selected_indices=routing.selected_indices,
+                        prev_pre_global=prev_pre_global,
                     )
-                    # Accumulate top-down latent feedback strictly inside active uncertain windows
-                    cur_mid = cur_mid + fb_tokens * routing.active_mask
-
-                x_in = self.inner_link(cur_mid) if self.inner_link is not None else cur_mid
-                late_out = self.sam3_wrapper.forward_late_vit(
-                    x_mid=x_in,
-                    selected_indices=routing.selected_indices,
-                    prev_pre_global=prev_pre_global,
-                )
-                fpn_feats, fpn_pos = self.sam3_wrapper.forward_neck(late_out.vit_out)
-
-            prev_pre_global = late_out.pre_global
+                    fpn_feats, fpn_pos = self.sam3_wrapper.forward_neck(late_out.vit_out)
+                    prev_pre_global = late_out.pre_global
 
             # Fast asymmetric closed-loop: run full SAM 3 DETR on Round 1 to obtain open-vocab
             # semantic/instance/presence priors; in Rounds r >= 2 reuse cached DETR priors while
             # updating spatial decoder_context & high-res FPN via sparse late-ViT recursion!
-            if not self.cfg.use_sam3_detr:
+            # In `decoder_only_recursion=True` mode, reuse cached Round-1 `decode_out` / `fpn_feats`.
+            if r > 0 and self.cfg.decoder_only_recursion:
+                assert prev_decode is not None
+                decode_out = prev_decode
+            elif not self.cfg.use_sam3_detr:
                 decode_out = self.sam3_wrapper.forward_concept_decode(
                     fpn_feats=fpn_feats,
                     fpn_pos=fpn_pos,
@@ -868,7 +904,11 @@ class GeoRecViT(nn.Module):
             elif self.sparse_refiner is not None and routing is not None:
                 assert prev_logits is not None and prev_fpn_high is not None and prev_probs is not None
                 assert cached_sat_up is not None
-                cur_fpn_ms = self.readout.fpn_fusion(decode_out.fpn_feats)
+                cur_fpn_ms = (
+                    prev_fpn_high
+                    if self.cfg.decoder_only_recursion
+                    else self.readout.fpn_fusion(decode_out.fpn_feats)
+                )
                 logits_r = self.sparse_refiner(
                     prev_logits=prev_logits,
                     fpn_high=cur_fpn_ms,
@@ -901,10 +941,13 @@ class GeoRecViT(nn.Module):
 
             round_logits.append(logits_r)
             prev_decode = decode_out
-            if r == 0 and r1_frozen:
-                with torch.no_grad():
+            if r == 0:
+                if r1_frozen:
+                    with torch.no_grad():
+                        prev_fpn_high = self.readout.fpn_fusion(decode_out.fpn_feats)
+                else:
                     prev_fpn_high = self.readout.fpn_fusion(decode_out.fpn_feats)
-            else:
+            elif not self.cfg.decoder_only_recursion:
                 prev_fpn_high = self.readout.fpn_fusion(decode_out.fpn_feats)
             prev_logits = logits_r
             prev_probs = F.softmax(logits_r, dim=1)

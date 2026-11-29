@@ -10,9 +10,11 @@ Measures:
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import json
 from pathlib import Path
 import time
+from typing import Any, Dict, Optional
 
 import torch
 import torch.nn.functional as F
@@ -30,9 +32,11 @@ from georecvit.models import (
 from georecvit.utils import (
     SegmentationMeter,
     build_dataset_manifest,
+    compute_confusion_matrix,
     compute_per_image_miou,
     extract_boundary_mask,
     load_georecvit_links,
+    load_georecvit_meta,
 )
 
 
@@ -48,7 +52,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--rounds_list", type=int, nargs="+", default=[1, 2, 3])
     p.add_argument("--windows_list", type=int, nargs="+", default=[1, 3, 5, 9])
     p.add_argument("--no_dinov3", action="store_true")
-    p.add_argument("--bidir_sat_recursion", action="store_true")
+    p.add_argument("--no_inner_link", action="store_true", default=None, help="Explicitly disable SpatialInnerLink (overrides checkpoint metadata)")
+    p.add_argument("--bidir_sat_recursion", action="store_true", default=None, help="Explicitly enable bidirectional A<->B recursion (auto-restored from checkpoint metadata if omitted)")
+    p.add_argument("--decoder_only_recursion", action="store_true", default=None, help="Explicitly enable decoder-only recursion (auto-restored from checkpoint metadata if omitted)")
+    p.add_argument("--disable_cspr", action="store_true", default=None, help="Explicitly disable CSPR in SparseResidualRefinementHead (auto-restored from checkpoint metadata if omitted)")
+    p.add_argument("--save_per_tile_cm", dest="save_per_tile_cm", action="store_true", default=True, help="Save integer [C, C] confusion matrices per tile for cluster/tile bootstrap (default: True)")
+    p.add_argument("--no_save_per_tile_cm", dest="save_per_tile_cm", action="store_false", help="Disable saving per-tile confusion matrices")
+    p.add_argument("--strict_ckpt_modules", dest="strict_ckpt_modules", action="store_true", default=None, help="Fail if any active trainable module is missing from checkpoint (default: True when sibling .json meta exists)")
+    p.add_argument("--no_strict_ckpt_modules", dest="strict_ckpt_modules", action="store_false", help="Allow missing active trainable modules when loading checkpoint")
     p.add_argument("--dinov3_split_layer", type=int, default=18)
     p.add_argument("--detr_every_round", action="store_true")
     p.add_argument("--class_chunk_size", type=int, default=2)
@@ -57,6 +68,62 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--output_json", type=str, default="results/eval_georecvit_sweep.json")
     return p.parse_args()
+
+
+def resolve_eval_arch_flags(
+    args: argparse.Namespace,
+    m_cfg: Dict[str, Any],
+    ckpt_meta: Optional[Dict[str, Any]],
+) -> Dict[str, bool]:
+    """Resolve architecture flags from sibling checkpoint `.json` metadata with explicit CLI overrides."""
+    meta_cfg = ckpt_meta.get("config", {}) if isinstance(ckpt_meta, dict) else {}
+    meta_modules = ckpt_meta.get("modules", []) if isinstance(ckpt_meta, dict) else []
+
+    if args.no_inner_link is True:
+        use_inner_link = False
+    elif "use_inner_link" in meta_cfg:
+        use_inner_link = bool(meta_cfg["use_inner_link"])
+    elif meta_modules:
+        use_inner_link = "inner_link" in meta_modules
+    else:
+        use_inner_link = bool(m_cfg.get("use_inner_link", True))
+
+    if args.decoder_only_recursion is True:
+        decoder_only_recursion = True
+    elif "decoder_only_recursion" in meta_cfg:
+        decoder_only_recursion = bool(meta_cfg["decoder_only_recursion"])
+    else:
+        decoder_only_recursion = False
+
+    if args.bidir_sat_recursion is True:
+        bidir_sat_recursion = True
+    elif "bidir_sat_recursion" in meta_cfg:
+        bidir_sat_recursion = bool(meta_cfg["bidir_sat_recursion"])
+    else:
+        bidir_sat_recursion = False
+    if decoder_only_recursion:
+        bidir_sat_recursion = False
+
+    if args.disable_cspr is True:
+        disable_cspr = True
+    elif "disable_cspr" in meta_cfg:
+        disable_cspr = bool(meta_cfg["disable_cspr"])
+    else:
+        disable_cspr = False
+
+    strict_ckpt_modules = (
+        bool(args.strict_ckpt_modules)
+        if args.strict_ckpt_modules is not None
+        else (ckpt_meta is not None)
+    )
+
+    return {
+        "use_inner_link": use_inner_link,
+        "bidir_sat_recursion": bidir_sat_recursion,
+        "decoder_only_recursion": decoder_only_recursion,
+        "disable_cspr": disable_cspr,
+        "strict_ckpt_modules": strict_ckpt_modules,
+    }
 
 
 def main() -> None:
@@ -111,23 +178,54 @@ def main() -> None:
         if use_dinov3
         else None
     )
+    ckpt_meta = load_georecvit_meta(args.links_ckpt)
+    resolved = resolve_eval_arch_flags(args, m_cfg, ckpt_meta)
+    max_r = max(args.rounds_list)
+
     model_cfg = GeoRecViTConfig(
         num_classes=int(ds_cfg["num_classes"]),
         pe_dim=sam3_wrapper.embed_dim,
         sat_dim=dinov3.embed_dim if dinov3 is not None else 1024,
         decoder_dim=sam3_wrapper.d_model,
         window_size=sam3_wrapper.window_size,
-        num_recursive_rounds=max(args.rounds_list),
+        num_recursive_rounds=max_r,
         sparse_top_windows=int(m_cfg.get("sparse_top_windows", 3)),
         use_sam3_detr=bool(getattr(sam3_wrapper, "has_detr", True)) and bool(m_cfg.get("use_sam3_detr", True)),
         detr_round1_only=(not args.detr_every_round) and bool(m_cfg.get("detr_round1_only", True)),
         use_dinov3=use_dinov3,
-        use_inner_link=True,
-        use_feedback_loop=(max(args.rounds_list) > 1),
-        bidir_sat_recursion=bool(args.bidir_sat_recursion),
+        use_inner_link=resolved["use_inner_link"],
+        use_feedback_loop=(max_r > 1),
+        bidir_sat_recursion=resolved["bidir_sat_recursion"],
+        decoder_only_recursion=resolved["decoder_only_recursion"],
+        disable_cspr=resolved["disable_cspr"],
     )
     model = GeoRecViT(sam3_wrapper, dinov3, model_cfg).to(device)
-    load_georecvit_links(model, args.links_ckpt, strict=False)
+    ckpt_state_keys = sorted(torch.load(args.links_ckpt, map_location="cpu", weights_only=True).keys())
+    loaded = load_georecvit_links(
+        model,
+        args.links_ckpt,
+        strict=False,
+        verify_expected_modules=resolved["strict_ckpt_modules"],
+    )
+    expected_modules = sorted(model.trainable_modules().keys())
+    missing_modules = [m for m in expected_modules if m not in loaded]
+    unexpected_ckpt_modules = [m for m in ckpt_state_keys if m not in expected_modules]
+    ckpt_load_report = {
+        "links_ckpt": str(args.links_ckpt),
+        "meta_found": ckpt_meta is not None,
+        "strict_ckpt_modules": resolved["strict_ckpt_modules"],
+        "expected_modules": expected_modules,
+        "loaded_modules": sorted(loaded.keys()),
+        "missing_modules": missing_modules,
+        "unexpected_ckpt_modules": unexpected_ckpt_modules,
+        "module_key_details": loaded,
+    }
+    print(f"[eval] Resolved GeoRecViTConfig: {asdict(model_cfg)}", flush=True)
+    print(
+        f"[eval] Loaded modules ({len(loaded)}/{len(expected_modules)}): "
+        f"{ckpt_load_report['loaded_modules']} | missing={missing_modules}",
+        flush=True,
+    )
     model.eval()
 
     _, val_ds = build_rs_datasets(
@@ -157,17 +255,20 @@ def main() -> None:
             "grid_hw": [int(n_wy), int(n_wx)],
             "tta": bool(args.tta),
             "links_ckpt": args.links_ckpt,
+            "resolved_config": asdict(model_cfg),
         },
         assert_no_overlap=False,
+        include_all_ids=True,
     )
 
     results = {
         "dataset": ds_cfg["name"],
+        "resolved_config": asdict(model_cfg),
+        "checkpoint_load_report": ckpt_load_report,
         "manifest": manifest,
         "params": model.count_parameters(),
         "sweeps": [],
     }
-    max_r = max(args.rounds_list)
 
     for top_m in args.windows_list:
         eff_m = max(1, min(int(top_m), num_windows))
@@ -176,6 +277,9 @@ def main() -> None:
         active_meters = {r: SegmentationMeter(len(class_names), class_names, ignore_index) for r in args.rounds_list}
         per_img_miou = {r: [] for r in args.rounds_list}
         per_img_bnd_miou = {r: [] for r in args.rounds_list}
+        per_tile_cm = {r: [] for r in args.rounds_list}
+        per_tile_bnd_cm = {r: [] for r in args.rounds_list}
+        sample_ids: list[str] = []
         t_total = 0.0
         n_img = 0
 
@@ -183,6 +287,11 @@ def main() -> None:
             for batch in tqdm(loader, desc=f"Sweep(M={eff_m}/{num_windows},R_max={max_r})"):
                 images = batch["image"].to(device, non_blocking=True)
                 masks = batch["mask"].to(device, non_blocking=True)
+                batch_ids = batch.get("sample_id")
+                if batch_ids is not None:
+                    sample_ids.extend(str(s) for s in batch_ids)
+                else:
+                    sample_ids.extend(str(n_img + b) for b in range(images.shape[0]))
                 if device.type == "cuda":
                     torch.cuda.synchronize()
                 t0 = time.perf_counter()
@@ -246,6 +355,13 @@ def main() -> None:
                         per_img_bnd_miou[r].append(
                             compute_per_image_miou(pred[b], boundary_targets[b], len(class_names), ignore_index)
                         )
+                        if args.save_per_tile_cm:
+                            per_tile_cm[r].append(
+                                compute_confusion_matrix(pred[b], masks[b], len(class_names), ignore_index)
+                            )
+                            per_tile_bnd_cm[r].append(
+                                compute_confusion_matrix(pred[b], boundary_targets[b], len(class_names), ignore_index)
+                            )
 
         entry = {
             "top_m_windows": top_m,
@@ -255,13 +371,23 @@ def main() -> None:
             "by_round": {f"R={r}": meters[r].compute() for r in args.rounds_list},
             "boundary_by_round_mIoU": {f"R={r}": boundary_meters[r].compute()["mIoU"] for r in args.rounds_list},
             "active_window_by_round_mIoU": {f"R={r}": active_meters[r].compute()["mIoU"] for r in args.rounds_list},
+            "sample_ids": sample_ids,
             "per_image_by_round_mIoU": {f"R={r}": per_img_miou[r] for r in args.rounds_list},
             "per_image_by_round_bnd_mIoU": {f"R={r}": per_img_bnd_miou[r] for r in args.rounds_list},
         }
+        if args.save_per_tile_cm:
+            entry["per_tile_cm"] = {f"R={r}": per_tile_cm[r] for r in args.rounds_list}
+            entry["per_tile_bnd_cm"] = {f"R={r}": per_tile_bnd_cm[r] for r in args.rounds_list}
         results["sweeps"].append(entry)
         summary_entry = {
             k: v for k, v in entry.items()
-            if k not in ("per_image_by_round_mIoU", "per_image_by_round_bnd_mIoU")
+            if k not in (
+                "sample_ids",
+                "per_image_by_round_mIoU",
+                "per_image_by_round_bnd_mIoU",
+                "per_tile_cm",
+                "per_tile_bnd_cm",
+            )
         }
         print(json.dumps(summary_entry, indent=2), flush=True)
 
