@@ -31,7 +31,13 @@ from georecvit.models import (
     SAM2RecursiveBackbone,
     SAM3RecursiveBackbone,
 )
-from georecvit.utils import SegmentationMeter, extract_boundary_mask, load_georecvit_links
+from georecvit.utils import (
+    SegmentationMeter,
+    build_dataset_manifest,
+    compute_per_image_miou,
+    extract_boundary_mask,
+    load_georecvit_links,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -191,13 +197,35 @@ def main() -> None:
     module_params["total_params"] = sum(p.numel() for p in model.parameters())
 
     _, val_ds = build_rs_datasets(
-        cfg, cache_dir=args.cache_dir, max_train_samples=4,
+        cfg,
+        cache_dir=args.cache_dir,
+        max_train_samples=4,
         max_val_samples=(args.max_val_samples if args.max_val_samples > 0 else None),
+        allow_val_fallback=True,
     )
     loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
     class_prompts = ds_cfg["class_prompts"]
     class_names = ds_cfg["class_names"]
     ignore_index = int(ds_cfg.get("ignore_index", 255))
+
+    n_wy = sam3_wrapper.grid_hw[0] // sam3_wrapper.window_size
+    n_wx = sam3_wrapper.grid_hw[1] // sam3_wrapper.window_size
+    num_windows = n_wy * n_wx
+    manifest = build_dataset_manifest(
+        None,
+        val_ds,
+        extra={
+            "dataset": ds_cfg["name"],
+            "precision": args.precision,
+            "expert_a": args.expert_a,
+            "num_windows": num_windows,
+            "grid_hw": [int(n_wy), int(n_wx)],
+            "top_m_windows": args.top_m_windows,
+            "max_val_samples": args.max_val_samples,
+            "links_ckpt": args.links_ckpt,
+        },
+        assert_no_overlap=False,
+    )
 
     # Appendix A: Test-Time Depth Extrapolation R = 1, 2, 3, 4, 5 (+ Appendix E panels & Appendix F embedding trajectories!)
     if device.type == "cuda":
@@ -206,9 +234,12 @@ def main() -> None:
     extrap_meters = {r: SegmentationMeter(len(class_names), class_names, ignore_index) for r in extrap_rounds}
     extrap_bnd = {r: SegmentationMeter(len(class_names), class_names, ignore_index) for r in extrap_rounds}
     extrap_act = {r: SegmentationMeter(len(class_names), class_names, ignore_index) for r in extrap_rounds}
+    per_img_miou = {r: [] for r in extrap_rounds}
+    per_img_bnd_miou = {r: [] for r in extrap_rounds}
     # Appendix F (mirrors RecursiveMAS Fig. 7): active-window class-distribution embeddings across R=1,2,3 vs GT
     num_cls = len(class_names)
     emb_gt_vecs: list[np.ndarray] = []
+    emb_window_tile_ids: list[int] = []
     emb_round_vecs: dict[int, list[np.ndarray]] = {1: [], 2: [], 3: []}
     vis_stats = []
     vis_indices = set(np.linspace(0, max(len(val_ds) - 1, 0), min(args.num_vis, len(val_ds)), dtype=int).tolist())
@@ -240,17 +271,24 @@ def main() -> None:
                 extrap_meters[r].update(pred, masks)
                 extrap_bnd[r].update(pred, b_targets)
                 extrap_act[r].update(pred, act_targets)
+                for b in range(pred.shape[0]):
+                    per_img_miou[r].append(
+                        compute_per_image_miou(pred[b], masks[b], len(class_names), ignore_index)
+                    )
+                    per_img_bnd_miou[r].append(
+                        compute_per_image_miou(pred[b], b_targets[b], len(class_names), ignore_index)
+                    )
 
-            # Collect 3x3 native-window pooled class distributions for active windows (mirrors RecursiveMAS Fig. 7)
+            # Collect native-window pooled class distributions for active windows (mirrors RecursiveMAS Fig. 7)
             valid_m = masks[0] != ignore_index
             gt_safe = torch.where(valid_m, masks[0], torch.zeros_like(masks[0]))
             gt_oh = F.one_hot(gt_safe, num_classes=num_cls).permute(2, 0, 1).float() * valid_m.unsqueeze(0).float()
             H_img, W_img = masks.shape[-2:]
-            gh, gw = H_img // 3, W_img // 3
-            for wy in range(3):
-                for wx in range(3):
-                    ys, ye = wy * gh, (wy + 1) * gh if wy < 2 else H_img
-                    xs, xe = wx * gw, (wx + 1) * gw if wx < 2 else W_img
+            gh, gw = H_img // n_wy, W_img // n_wx
+            for wy in range(n_wy):
+                for wx in range(n_wx):
+                    ys, ye = wy * gh, (wy + 1) * gh if wy < n_wy - 1 else H_img
+                    xs, xe = wx * gw, (wx + 1) * gw if wx < n_wx - 1 else W_img
                     if u_up[0, ys:ye, xs:xe].float().mean().item() < 0.5:
                         continue
                     v_patch = valid_m[ys:ye, xs:xe]
@@ -259,6 +297,7 @@ def main() -> None:
                         continue
                     gt_v = (gt_oh[:, ys:ye, xs:xe].sum(dim=(1, 2)) / denom).cpu().numpy()
                     emb_gt_vecs.append(gt_v)
+                    emb_window_tile_ids.append(int(idx))
                     for r in (1, 2, 3):
                         pr_v = ((probs_r[r][0, :, ys:ye, xs:xe] * v_patch.unsqueeze(0).float()).sum(dim=(1, 2)) / denom).cpu().numpy()
                         emb_round_vecs[r].append(pr_v)
@@ -285,6 +324,8 @@ def main() -> None:
         gt_2d = (gt_mat - mean_vec) @ basis2
         appendix_f = {
             "num_active_windows": int(gt_mat.shape[0]),
+            "grid_hw": [int(n_wy), int(n_wx)],
+            "window_tile_ids": emb_window_tile_ids,
             "gt_2d": np.round(gt_2d, 5).tolist(),
             "rounds": {},
         }
@@ -299,13 +340,18 @@ def main() -> None:
                 "centroid_shift_2d": round(float(np.linalg.norm(r_2d.mean(axis=0) - gt_2d.mean(axis=0))), 5),
             }
 
+    eff_m = max(1, min(int(args.top_m_windows), num_windows))
     appendix_a = {
         "top_m_windows": args.top_m_windows,
+        "num_windows": num_windows,
+        "active_window_ratio": round(eff_m / float(num_windows), 4),
         "avg_latency_ms_at_R5": extrap_latency_ms,
         "peak_eval_vram_gb": peak_vram_gb,
         "by_round": {f"R={r}": extrap_meters[r].compute() for r in extrap_rounds},
         "boundary_by_round_mIoU": {f"R={r}": extrap_bnd[r].compute()["mIoU"] for r in extrap_rounds},
         "active_window_by_round_mIoU": {f"R={r}": extrap_act[r].compute()["mIoU"] for r in extrap_rounds},
+        "per_image_by_round_mIoU": {f"R={r}": per_img_miou[r] for r in extrap_rounds},
+        "per_image_by_round_bnd_mIoU": {f"R={r}": per_img_bnd_miou[r] for r in extrap_rounds},
     }
 
     # Appendix B: Routing Strategy Ablation (Random vs Entropy-Only vs Disagreement-Only vs Hybrid STE)
@@ -357,7 +403,13 @@ def main() -> None:
         for dom in ("Urban", "Rural"):
             dom_cfg = json.loads(json.dumps(cfg))
             dom_cfg["dataset"]["domains"] = [dom]
-            _, dom_ds = build_rs_datasets(dom_cfg, cache_dir=args.cache_dir, max_train_samples=4, max_val_samples=200)
+            _, dom_ds = build_rs_datasets(
+                dom_cfg,
+                cache_dir=args.cache_dir,
+                max_train_samples=4,
+                max_val_samples=200,
+                allow_val_fallback=True,
+            )
             dom_loader = DataLoader(dom_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
             dm1 = SegmentationMeter(len(class_names), class_names, ignore_index)
             dm3 = SegmentationMeter(len(class_names), class_names, ignore_index)
@@ -387,6 +439,9 @@ def main() -> None:
         "dataset": ds_cfg["name"],
         "links_ckpt": args.links_ckpt,
         "bidir_sat_recursion": bool(args.bidir_sat_recursion),
+        "manifest": manifest,
+        "per_image_by_round_mIoU": appendix_a["per_image_by_round_mIoU"],
+        "per_image_by_round_bnd_mIoU": appendix_a["per_image_by_round_bnd_mIoU"],
         "appendix_a_depth_extrapolation_R1_to_R5": appendix_a,
         "appendix_b_routing_strategy_ablation": appendix_b,
         "appendix_c_domain_breakdown": appendix_c,

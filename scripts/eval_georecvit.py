@@ -27,7 +27,13 @@ from georecvit.models import (
     SAM2RecursiveBackbone,
     SAM3RecursiveBackbone,
 )
-from georecvit.utils import SegmentationMeter, extract_boundary_mask, load_georecvit_links
+from georecvit.utils import (
+    SegmentationMeter,
+    build_dataset_manifest,
+    compute_per_image_miou,
+    extract_boundary_mask,
+    load_georecvit_links,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -129,6 +135,7 @@ def main() -> None:
         cache_dir=args.cache_dir,
         max_train_samples=4,
         max_val_samples=(args.max_val_samples if args.max_val_samples > 0 else None),
+        allow_val_fallback=True,
     )
     loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=True)
 
@@ -136,18 +143,44 @@ def main() -> None:
     class_names = ds_cfg["class_names"]
     ignore_index = int(ds_cfg.get("ignore_index", 255))
 
-    results = {"dataset": ds_cfg["name"], "params": model.count_parameters(), "sweeps": []}
+    n_wy = sam3_wrapper.grid_hw[0] // sam3_wrapper.window_size
+    n_wx = sam3_wrapper.grid_hw[1] // sam3_wrapper.window_size
+    num_windows = n_wy * n_wx
+    manifest = build_dataset_manifest(
+        None,
+        val_ds,
+        extra={
+            "dataset": ds_cfg["name"],
+            "precision": args.precision,
+            "expert_a": args.expert_a,
+            "num_windows": num_windows,
+            "grid_hw": [int(n_wy), int(n_wx)],
+            "tta": bool(args.tta),
+            "links_ckpt": args.links_ckpt,
+        },
+        assert_no_overlap=False,
+    )
+
+    results = {
+        "dataset": ds_cfg["name"],
+        "manifest": manifest,
+        "params": model.count_parameters(),
+        "sweeps": [],
+    }
     max_r = max(args.rounds_list)
 
     for top_m in args.windows_list:
+        eff_m = max(1, min(int(top_m), num_windows))
         meters = {r: SegmentationMeter(len(class_names), class_names, ignore_index) for r in args.rounds_list}
         boundary_meters = {r: SegmentationMeter(len(class_names), class_names, ignore_index) for r in args.rounds_list}
         active_meters = {r: SegmentationMeter(len(class_names), class_names, ignore_index) for r in args.rounds_list}
+        per_img_miou = {r: [] for r in args.rounds_list}
+        per_img_bnd_miou = {r: [] for r in args.rounds_list}
         t_total = 0.0
         n_img = 0
 
         with torch.inference_mode():
-            for batch in tqdm(loader, desc=f"Sweep(M={top_m}/9,R_max={max_r})"):
+            for batch in tqdm(loader, desc=f"Sweep(M={eff_m}/{num_windows},R_max={max_r})"):
                 images = batch["image"].to(device, non_blocking=True)
                 masks = batch["mask"].to(device, non_blocking=True)
                 if device.type == "cuda":
@@ -206,17 +239,31 @@ def main() -> None:
                     boundary_meters[r].update(pred, boundary_targets)
                     if union_active is not None:
                         active_meters[r].update(pred, union_active)
+                    for b in range(pred.shape[0]):
+                        per_img_miou[r].append(
+                            compute_per_image_miou(pred[b], masks[b], len(class_names), ignore_index)
+                        )
+                        per_img_bnd_miou[r].append(
+                            compute_per_image_miou(pred[b], boundary_targets[b], len(class_names), ignore_index)
+                        )
 
         entry = {
             "top_m_windows": top_m,
-            "active_window_ratio": round(top_m / 9.0, 3),
+            "num_windows": num_windows,
+            "active_window_ratio": round(eff_m / float(num_windows), 4),
             "avg_latency_ms_at_max_R": round(1000.0 * t_total / max(n_img, 1), 2),
             "by_round": {f"R={r}": meters[r].compute() for r in args.rounds_list},
             "boundary_by_round_mIoU": {f"R={r}": boundary_meters[r].compute()["mIoU"] for r in args.rounds_list},
             "active_window_by_round_mIoU": {f"R={r}": active_meters[r].compute()["mIoU"] for r in args.rounds_list},
+            "per_image_by_round_mIoU": {f"R={r}": per_img_miou[r] for r in args.rounds_list},
+            "per_image_by_round_bnd_mIoU": {f"R={r}": per_img_bnd_miou[r] for r in args.rounds_list},
         }
         results["sweeps"].append(entry)
-        print(json.dumps(entry, indent=2), flush=True)
+        summary_entry = {
+            k: v for k, v in entry.items()
+            if k not in ("per_image_by_round_mIoU", "per_image_by_round_bnd_mIoU")
+        }
+        print(json.dumps(summary_entry, indent=2), flush=True)
 
     out_path = Path(args.output_json)
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,7 @@ features enter SAM 3's frozen `blocks[24:32]` strictly in-distribution.
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import random
 import time
@@ -26,7 +27,7 @@ from georecvit.models import (
     SAM2RecursiveBackbone,
     SAM3RecursiveBackbone,
 )
-from georecvit.utils import save_georecvit_links
+from georecvit.utils import build_dataset_manifest, save_georecvit_links
 
 
 def parse_args() -> argparse.Namespace:
@@ -130,8 +131,23 @@ def main() -> None:
         inner_params, lr=lr, weight_decay=float(t_cfg.get("weight_decay", 0.01)), betas=(0.9, 0.95)
     )
 
-    train_ds, _ = build_rs_datasets(
+    train_ds, val_ds = build_rs_datasets(
         cfg, cache_dir=args.cache_dir, max_train_samples=max_samples, max_val_samples=4
+    )
+    manifest = build_dataset_manifest(
+        train_ds,
+        val_ds,
+        extra={
+            "dataset": ds_cfg["name"],
+            "expert_a": args.expert_a,
+            "precision": args.precision,
+            "seed": args.seed,
+            "args": vars(args),
+            "trainable_params": sum(p.numel() for p in inner_params),
+            "param_counts": model.count_parameters(),
+            "epochs": epochs,
+        },
+        assert_no_overlap=True,
     )
     loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True
@@ -140,6 +156,8 @@ def main() -> None:
     scaler = torch.amp.GradScaler("cuda", enabled=(args.precision == "fp16" and device.type == "cuda"))
 
     t0 = time.time()
+    avg_loss = 0.0
+    loss_history = []
     for ep in range(1, epochs + 1):
         loss_sum = 0.0
         for batch in tqdm(loader, desc=f"Inner-Epoch {ep}/{epochs}"):
@@ -161,8 +179,10 @@ def main() -> None:
             loss_sum += float(loss.item())
 
         avg_loss = loss_sum / max(len(loader), 1)
+        elapsed_sec = round(time.time() - t0, 2)
+        loss_history.append({"epoch": ep, "avg_loss": round(avg_loss, 6), "elapsed_sec": elapsed_sec})
         print(
-            f"[inner] epoch={ep}/{epochs} avg_loss={avg_loss:.4f} elapsed={time.time()-t0:.1f}s",
+            f"[inner] epoch={ep}/{epochs} avg_loss={avg_loss:.4f} elapsed={elapsed_sec:.1f}s",
             flush=True,
         )
 
@@ -170,9 +190,23 @@ def main() -> None:
         model,
         output_dir=args.save_dir,
         tag="inner_warmstart",
-        extra_meta={"dataset": ds_cfg["name"], "epochs": epochs, "final_loss": avg_loss},
+        extra_meta={
+            "dataset": ds_cfg["name"],
+            "epochs": epochs,
+            "final_loss": avg_loss,
+            "train_samples": manifest["train_samples"],
+            "train_ids_sha256": manifest["train_ids_sha256"],
+        },
     )
+    manifest["loss_history"] = loss_history
+    manifest["final_loss"] = round(avg_loss, 6)
+    manifest["checkpoint_path"] = str(ckpt_path)
+    manifest_path = Path(args.save_dir) / "stage1_inner_manifest.json"
+    manifest_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=2)
     print(f"[inner] Saved inner warm-start checkpoint to {ckpt_path}", flush=True)
+    print(f"[inner] Saved Stage-1 manifest to {manifest_path}", flush=True)
 
 
 if __name__ == "__main__":

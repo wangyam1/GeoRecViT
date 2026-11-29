@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import random
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import warnings
 
 import numpy as np
 from PIL import Image
@@ -82,13 +83,23 @@ class RemoteSensingSegDataset(Dataset):
         target_size: int = 1008,
         augment: bool = False,
         max_samples: Optional[int] = None,
+        split_name: str = "",
     ) -> None:
         super().__init__()
-        if max_samples is not None and max_samples > 0 and max_samples < len(hf_split):
+        full_len = len(hf_split)
+        if max_samples is not None and max_samples > 0 and max_samples < full_len:
             # Deterministic uniform striding covers all geographic regions / domains evenly
-            indices = np.linspace(0, len(hf_split) - 1, max_samples, dtype=int).tolist()
+            indices = np.linspace(0, full_len - 1, max_samples, dtype=int).tolist()
             hf_split = hf_split.select(indices)
+        else:
+            indices = list(range(full_len))
         self.ds = hf_split
+        self.split_name = str(split_name)
+        self.sample_indices: List[int] = [int(i) for i in indices]
+        self.sample_ids: List[str] = [
+            f"{self.split_name}:{i}" if self.split_name else str(i)
+            for i in self.sample_indices
+        ]
         self.image_column = image_column
         self.mask_column = mask_column
         self.num_classes = num_classes
@@ -161,6 +172,7 @@ class RemoteSensingSegDataset(Dataset):
             "image": img_tensor,
             "mask": mask_tensor,
             "index": idx,
+            "sample_id": self.sample_ids[idx],
         }
 
 
@@ -176,14 +188,30 @@ class LocalPairedSegDataset(Dataset):
         target_size: int = 1008,
         augment: bool = False,
         max_samples: Optional[int] = None,
+        root_dir: Optional[Path] = None,
     ) -> None:
         super().__init__()
         pair_list = list(pairs)
-        if max_samples is not None and max_samples > 0 and max_samples < len(pair_list):
+        full_len = len(pair_list)
+        if max_samples is not None and max_samples > 0 and max_samples < full_len:
             # Deterministic uniform striding preserves balanced Urban + Rural coverage
-            indices = np.linspace(0, len(pair_list) - 1, max_samples, dtype=int).tolist()
+            indices = np.linspace(0, full_len - 1, max_samples, dtype=int).tolist()
             pair_list = [pair_list[i] for i in indices]
+        else:
+            indices = list(range(full_len))
         self.pairs = pair_list
+        self.root_dir = Path(root_dir).resolve() if root_dir is not None else None
+        self.sample_indices: List[int] = [int(i) for i in indices]
+        self.sample_ids: List[str] = []
+        for img_p, _ in self.pairs:
+            p_resolved = Path(img_p).resolve()
+            if self.root_dir is not None:
+                try:
+                    self.sample_ids.append(p_resolved.relative_to(self.root_dir).as_posix())
+                    continue
+                except ValueError:
+                    pass
+            self.sample_ids.append(Path(img_p).as_posix())
         self.num_classes = num_classes
         self.ignore_index = ignore_index
         self.target_size = target_size
@@ -248,7 +276,12 @@ class LocalPairedSegDataset(Dataset):
         img_np = np.asarray(img, dtype=np.float32) / 255.0
         img_tensor = torch.from_numpy(img_np).permute(2, 0, 1).contiguous()
         mask_tensor = torch.from_numpy(np.asarray(mask_img, dtype=np.int64))
-        return {"image": img_tensor, "mask": mask_tensor, "index": idx}
+        return {
+            "image": img_tensor,
+            "mask": mask_tensor,
+            "index": idx,
+            "sample_id": self.sample_ids[idx],
+        }
 
 
 def _collect_loveda_pairs(root: Path, split: str, domains: Sequence[str]) -> list[Tuple[Path, Path]]:
@@ -270,8 +303,19 @@ def build_rs_datasets(
     cache_dir: Optional[str] = None,
     max_train_samples: Optional[int] = None,
     max_val_samples: Optional[int] = None,
+    allow_val_fallback: bool = False,
 ) -> Tuple[Dataset, Dataset]:
-    """Load train and val splits from local LoveDA Zenodo folders or HuggingFace Hub."""
+    """Load train and val splits from local LoveDA Zenodo folders or HuggingFace Hub.
+
+    Args:
+        cfg: Parsed YAML dataset/model config.
+        cache_dir: Optional local dataset cache root.
+        max_train_samples: Optional deterministic uniform stride cap on train split.
+        max_val_samples: Optional deterministic uniform stride cap on val split.
+        allow_val_fallback: If False (default for all training scripts), raises
+            FileNotFoundError when local LoveDA `Train/` pairs are absent instead of
+            silently falling back to `val_pairs[:4]`. Set True only in val-only scripts.
+    """
     ds_cfg = cfg["dataset"]
     source = str(ds_cfg.get("source", "hf")).lower()
     num_classes = int(ds_cfg["num_classes"])
@@ -282,30 +326,60 @@ def build_rs_datasets(
     if source == "local_loveda":
         root = Path(ds_cfg.get("local_root") or (Path(cache_dir or "/content/georecvit_cache/datasets") / "loveda"))
         domains = ds_cfg.get("domains", ["Urban", "Rural"])
-        train_pairs = _collect_loveda_pairs(root, str(ds_cfg.get("train_split", "Train")), domains)
-        val_pairs = _collect_loveda_pairs(root, str(ds_cfg.get("val_split", "Val")), domains)
+        train_split = str(ds_cfg.get("train_split", "Train"))
+        val_split = str(ds_cfg.get("val_split", "Val"))
+        train_pairs = _collect_loveda_pairs(root, train_split, domains)
+        val_pairs = _collect_loveda_pairs(root, val_split, domains)
         if not val_pairs:
             raise FileNotFoundError(
-                f"LoveDA Val pairs not found under {root}. Run setup_colab_env.py to fetch Zenodo Val.zip."
+                f"LoveDA Val pairs not found under {root / val_split}. "
+                "Run setup_colab_env.py to fetch Zenodo Val.zip."
             )
-        # Allow val-only mode (e.g. Baseline 0 eval) when Train.zip hasn't been extracted yet
         if not train_pairs:
+            if not allow_val_fallback:
+                raise FileNotFoundError(
+                    f"LoveDA Train pairs not found under {root / train_split}. "
+                    "Refusing to fall back to Val pairs during training to prevent data leakage. "
+                    "Download and extract official LoveDA Train.zip (e.g. DOWNLOAD_LOVEDA_TRAIN=1 "
+                    "python3 scripts/setup_colab_env.py), or pass allow_val_fallback=True for "
+                    "val-only evaluation scripts."
+                )
+            msg = (
+                f"[rs_datasets] WARNING: LoveDA Train pairs not found under {root / train_split}; "
+                "using val_pairs[:4] placeholder because allow_val_fallback=True (val-only mode)."
+            )
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            print(msg, flush=True)
             train_pairs = val_pairs[:4]
         train_ds = LocalPairedSegDataset(
-            train_pairs, num_classes=num_classes, ignore_index=ignore_index,
-            label_mode=label_mode, target_size=target_size, augment=True, max_samples=max_train_samples,
+            train_pairs,
+            num_classes=num_classes,
+            ignore_index=ignore_index,
+            label_mode=label_mode,
+            target_size=target_size,
+            augment=True,
+            max_samples=max_train_samples,
+            root_dir=root,
         )
         val_ds = LocalPairedSegDataset(
-            val_pairs, num_classes=num_classes, ignore_index=ignore_index,
-            label_mode=label_mode, target_size=target_size, augment=False, max_samples=max_val_samples,
+            val_pairs,
+            num_classes=num_classes,
+            ignore_index=ignore_index,
+            label_mode=label_mode,
+            target_size=target_size,
+            augment=False,
+            max_samples=max_val_samples,
+            root_dir=root,
         )
         return train_ds, val_ds
 
     from datasets import load_dataset
 
     hf_repo = ds_cfg["hf_repo"]
-    train_hf = load_dataset(hf_repo, split=ds_cfg["train_split"], cache_dir=cache_dir)
-    val_hf = load_dataset(hf_repo, split=ds_cfg["val_split"], cache_dir=cache_dir)
+    train_split = str(ds_cfg["train_split"])
+    val_split = str(ds_cfg["val_split"])
+    train_hf = load_dataset(hf_repo, split=train_split, cache_dir=cache_dir)
+    val_hf = load_dataset(hf_repo, split=val_split, cache_dir=cache_dir)
 
     common = dict(
         image_column=ds_cfg["image_column"],
@@ -316,9 +390,9 @@ def build_rs_datasets(
         target_size=target_size,
     )
     train_ds = RemoteSensingSegDataset(
-        train_hf, augment=True, max_samples=max_train_samples, **common
+        train_hf, augment=True, max_samples=max_train_samples, split_name=train_split, **common
     )
     val_ds = RemoteSensingSegDataset(
-        val_hf, augment=False, max_samples=max_val_samples, **common
+        val_hf, augment=False, max_samples=max_val_samples, split_name=val_split, **common
     )
     return train_ds, val_ds

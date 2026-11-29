@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 from georecvit.data import build_rs_datasets, load_yaml_config
 from georecvit.models import DINOv3Expert, GeoRecViT, GeoRecViTConfig, SAM3RecursiveBackbone
-from georecvit.utils import load_georecvit_links
+from georecvit.utils import build_dataset_manifest, load_georecvit_links
 
 
 # Distinct color palette for up to 8 land-cover classes (OpenEarthMap / LoveDA)
@@ -196,6 +196,13 @@ def main() -> None:
         cache_dir=args.cache_dir,
         max_train_samples=4,
         max_val_samples=max(args.num_stat_images, args.num_vis),
+        allow_val_fallback=True,
+    )
+    manifest = build_dataset_manifest(
+        None,
+        val_ds,
+        extra={"dataset": ds_cfg["name"], "precision": args.precision},
+        assert_no_overlap=False,
     )
 
     out_dir = Path(args.output_dir)
@@ -291,6 +298,7 @@ def main() -> None:
 
     report = {
         "dataset": ds_cfg["name"],
+        "manifest": manifest,
         "num_stat_images": len(val_ds),
         "num_tokens_analyzed": int(t_pe.shape[0]),
         "panel_layout_2x4": [

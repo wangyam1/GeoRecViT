@@ -13,14 +13,18 @@ Verifies:
 from __future__ import annotations
 
 from pathlib import Path
+import sys
+import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
+import warnings
 
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from georecvit.data.rs_datasets import normalize_mask_array
+from georecvit.data.rs_datasets import build_rs_datasets, normalize_mask_array
 from georecvit.losses import MultiRoundSegmentationLoss
 from georecvit.models import DINOv3OnlySegmenter, GeoRecViT, GeoRecViTConfig, UncertaintyWindowRouter
 from georecvit.models.dinov3_expert import DINOv3EarlyOutput
@@ -28,6 +32,8 @@ from georecvit.models.sam3_wrapper import LateViTOutput, SAM3DecodeOutput
 from georecvit.models.uncertainty_router import gather_selected_windows, scatter_selected_windows
 from georecvit.utils import (
     SegmentationMeter,
+    build_dataset_manifest,
+    compute_per_image_miou,
     extract_boundary_mask,
     load_georecvit_links,
     save_georecvit_links,
@@ -199,7 +205,11 @@ def test_uncertainty_router_budget_and_mask() -> None:
     assert out.active_mask.sum(dim=(1, 2, 3)).tolist() == [48.0, 48.0]
 
 
-def test_georecvit_inner_and_outer_end_to_end(tmp_path: Path) -> None:
+def test_georecvit_inner_and_outer_end_to_end(tmp_path: Optional[Path] = None) -> None:
+    if tmp_path is None:
+        with tempfile.TemporaryDirectory() as td:
+            test_georecvit_inner_and_outer_end_to_end(Path(td))
+            return
     torch.manual_seed(0)
     sam3 = _MockSAM3Wrapper(pe_dim=64, d_model=32, grid=12, window_size=4)
     dino = _MockDINOv3Expert(sat_dim=64, grid=12)
@@ -440,3 +450,303 @@ def test_georecvit_bidirectional_a2b_recursion() -> None:
     act = ev["active_masks_hi"][0]
     assert diff[act.expand_as(diff) < 0.5].max().item() < 1e-6
     assert diff[act.expand_as(diff) > 0.5].max().item() > 1e-5
+
+
+class _MockSAM2Wrapper(nn.Module):
+    """Lightweight CPU mock matching SAM2RecursiveBackbone (576-d, 4x4=16 windows, zero DETR)."""
+
+    def __init__(self, pe_dim: int = 576, d_model: int = 32, grid: int = 16, window_size: int = 4) -> None:
+        super().__init__()
+        self.embed_dim = pe_dim
+        self.d_model = d_model
+        self.grid_hw = (grid, grid)
+        self.window_size = window_size
+        self.has_detr = False
+
+        self.early_conv = nn.Conv2d(3, pe_dim, kernel_size=1)
+        self.late_win_blocks = nn.ModuleList([_MockWindowBlock(pe_dim, window_size) for _ in range(2)])
+        self.global_block = _MockWindowBlock(pe_dim, 0)
+        self.neck_hi = nn.Conv2d(pe_dim, d_model, kernel_size=1)
+        self.neck_mid = nn.Conv2d(pe_dim, d_model, kernel_size=1)
+        self.neck_lo = nn.Conv2d(pe_dim, d_model, kernel_size=1)
+
+        for p in self.parameters():
+            p.requires_grad = False
+        self.eval()
+
+    @torch.no_grad()
+    def encode_class_prompts(self, class_prompts: Sequence[str], device: torch.device) -> Dict[str, torch.Tensor]:
+        C = len(class_prompts)
+        proto = torch.zeros((C, self.d_model), device=device, dtype=torch.float32)
+        for i in range(C):
+            proto[i, i % self.d_model] = 1.0
+        return {"class_prototypes": proto}
+
+    @torch.no_grad()
+    def forward_early_vit(self, images_01: torch.Tensor) -> torch.Tensor:
+        x = F.interpolate(images_01, size=self.grid_hw, mode="bilinear", align_corners=False)
+        return self.early_conv(x).permute(0, 2, 3, 1).contiguous()
+
+    def forward_late_vit(
+        self,
+        x_mid: torch.Tensor,
+        selected_indices: Optional[torch.Tensor] = None,
+        prev_pre_global: Optional[torch.Tensor] = None,
+    ) -> LateViTOutput:
+        if selected_indices is not None and prev_pre_global is not None:
+            sel, _ = gather_selected_windows(x_mid, selected_indices, window_size=self.window_size)
+            for blk in self.late_win_blocks:
+                sel = blk(sel)
+            pre_global = scatter_selected_windows(
+                prev_pre_global, sel, selected_indices, window_size=self.window_size
+            )
+        else:
+            pre_global = x_mid
+            for blk in self.late_win_blocks:
+                pre_global = blk(pre_global)
+        g = self.global_block(pre_global)
+        return LateViTOutput(pre_global=pre_global, vit_out=g.permute(0, 3, 1, 2).contiguous())
+
+    def forward_neck(self, vit_out: torch.Tensor) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        hi = F.interpolate(self.neck_hi(vit_out), scale_factor=2, mode="bilinear", align_corners=False)
+        mid = self.neck_mid(vit_out)
+        lo = self.neck_lo(vit_out)
+        return [hi, mid, lo], [torch.zeros_like(hi), torch.zeros_like(mid), torch.zeros_like(lo)]
+
+    def forward_concept_decode(
+        self,
+        fpn_feats: List[torch.Tensor],
+        fpn_pos: List[torch.Tensor],
+        text_out: Dict[str, torch.Tensor],
+        run_detr: bool = False,
+    ) -> SAM3DecodeOutput:
+        B = fpn_feats[0].shape[0]
+        device = fpn_feats[0].device
+        dtype = fpn_feats[0].dtype
+        C = text_out["class_prototypes"].shape[0]
+        H_hi, W_hi = fpn_feats[0].shape[-2:]
+        return SAM3DecodeOutput(
+            sem_logits=torch.zeros((B, C, H_hi, W_hi), device=device, dtype=dtype),
+            inst_probs=torch.full((B, C, H_hi, W_hi), 0.5, device=device, dtype=dtype),
+            presence_probs=torch.ones((B, C), device=device, dtype=dtype),
+            decoder_context=fpn_feats[-1],
+            fpn_feats=fpn_feats,
+        )
+
+
+def test_sam2_576d_4x4_window_routing_and_zero_native_drift() -> None:
+    torch.manual_seed(21)
+    sam2 = _MockSAM2Wrapper(pe_dim=576, d_model=32, grid=16, window_size=4)
+    dino = _MockDINOv3Expert(sat_dim=1024, grid=16, patch_grid=8)
+    num_windows = (sam2.grid_hw[0] // sam2.window_size) * (sam2.grid_hw[1] // sam2.window_size)
+    assert num_windows == 16
+    assert not sam2.has_detr
+
+    cfg = GeoRecViTConfig(
+        num_classes=7,
+        pe_dim=576,
+        sat_dim=1024,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=3,
+        sparse_top_windows=5,
+        use_sam3_detr=False,
+        bidir_sat_recursion=True,
+        anchor_perturb_prob=0.5,
+    )
+    model = GeoRecViT(sam2, dino, cfg)
+    model.freeze_round1_anchor()
+    model.train()
+
+    imgs = torch.rand(1, 3, 32, 32)
+    masks = torch.randint(0, 7, (1, 32, 32))
+    prompts = [f"class_{i}" for i in range(7)]
+
+    out = model(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=5, return_routing=True)
+    assert len(out["round_logits"]) == 3
+    assert out["final_logits"].shape == (1, 7, 32, 32)
+    assert len(out["active_ratios"]) == 3
+    assert out["active_ratios"][0] == 1.0
+    assert abs(out["active_ratios"][1] - (5.0 / 16.0)) < 1e-6
+    assert abs(out["active_ratios"][2] - (5.0 / 16.0)) < 1e-6
+    assert out["routing_history"][0].selected_indices.shape == (1, 5)
+    assert out["routing_history"][0].active_mask.sum().item() == 5 * 4 * 4
+
+    crit = MultiRoundSegmentationLoss(ignore_index=255, active_refine_weight=1.5, skip_round1_loss=True)
+    crit(out["round_logits"], masks, active_masks_hi=out["active_masks_hi"])["loss"].backward()
+
+    for mod_name in (
+        "pe_to_sat_outer_link",
+        "sat_feedback_link",
+        "sat_inner_link",
+        "sat_to_pe_delta_link",
+        "feedback_outer_link",
+        "router",
+        "sparse_refiner",
+    ):
+        mod = getattr(model, mod_name)
+        assert any(p.grad is not None and p.grad.abs().sum().item() > 0 for p in mod.parameters()), (
+            f"SAM 2.1 bidirectional 576d<->1024d module {mod_name} received no grad!"
+        )
+    assert all(p.grad is None for p in sam2.parameters())
+    assert all(p.grad is None for p in dino.parameters())
+    for frozen_name in ("sat_outer_link", "inner_link", "readout"):
+        assert all(p.grad is None for p in getattr(model, frozen_name).parameters())
+
+    # Exact 0.0 L2 logit shift outside union of active windows on the native logit grid
+    model.eval()
+    with torch.no_grad():
+        ev = model(imgs, class_prompts=prompts, num_rounds=3, top_m_windows=5)
+    delta_l2 = (ev["round_logits"][-1] - ev["round_logits"][0]).norm(dim=1, keepdim=True)
+    union_act = torch.stack(ev["active_masks_hi"], dim=0).amax(dim=0) > 0.5
+    assert delta_l2[~union_act].max().item() == 0.0
+    assert delta_l2[union_act].max().item() > 1e-5
+
+
+def test_loveda_missing_train_raises_without_fallback(tmp_path: Optional[Path] = None) -> None:
+    if tmp_path is None:
+        with tempfile.TemporaryDirectory() as td:
+            test_loveda_missing_train_raises_without_fallback(Path(td))
+            return
+
+    loveda_root = tmp_path / "loveda"
+    for dom in ("Urban", "Rural"):
+        img_dir = loveda_root / "Val" / dom / "images_png"
+        msk_dir = loveda_root / "Val" / dom / "masks_png"
+        img_dir.mkdir(parents=True, exist_ok=True)
+        msk_dir.mkdir(parents=True, exist_ok=True)
+        for k in range(3):
+            img_arr = np.full((16, 16, 3), fill_value=30 * (k + 1), dtype=np.uint8)
+            msk_arr = np.full((16, 16), fill_value=(k % 7) + 1, dtype=np.uint8)
+            Image.fromarray(img_arr).save(img_dir / f"{k}.png")
+            Image.fromarray(msk_arr).save(msk_dir / f"{k}.png")
+
+    cfg = {
+        "dataset": {
+            "name": "loveda",
+            "source": "local_loveda",
+            "local_root": str(loveda_root),
+            "train_split": "Train",
+            "val_split": "Val",
+            "domains": ["Urban", "Rural"],
+            "num_classes": 7,
+            "ignore_index": 255,
+            "label_mode": "auto",
+            "sam3_resolution": 16,
+        }
+    }
+
+    # Default allow_val_fallback=False MUST raise FileNotFoundError
+    raised = False
+    try:
+        build_rs_datasets(cfg, allow_val_fallback=False)
+    except FileNotFoundError as exc:
+        raised = True
+        assert "Train.zip" in str(exc) or "DOWNLOAD_LOVEDA_TRAIN" in str(exc)
+    assert raised, "Expected FileNotFoundError when LoveDA Train/ is missing and allow_val_fallback=False"
+
+    # Explicit allow_val_fallback=True succeeds for val-only scripts and logs exact overlap
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        train_fb, val_ds = build_rs_datasets(cfg, allow_val_fallback=True)
+        assert len(caught) >= 1
+    assert len(train_fb) == 4
+    assert len(val_ds) == 6
+    assert len(val_ds.sample_ids) == 6 and len(val_ds.sample_indices) == 6
+    assert val_ds.sample_ids[0].startswith("Val/")
+    fb_manifest = build_dataset_manifest(train_fb, val_ds, assert_no_overlap=False)
+    assert fb_manifest["train_val_overlap_count"] == 4
+
+    # Adding Train/ allows allow_val_fallback=False with zero train/val overlap
+    tr_img_dir = loveda_root / "Train" / "Urban" / "images_png"
+    tr_msk_dir = loveda_root / "Train" / "Urban" / "masks_png"
+    tr_img_dir.mkdir(parents=True, exist_ok=True)
+    tr_msk_dir.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(np.zeros((16, 16, 3), dtype=np.uint8)).save(tr_img_dir / "t0.png")
+    Image.fromarray(np.ones((16, 16), dtype=np.uint8)).save(tr_msk_dir / "t0.png")
+    train_ok, val_ok = build_rs_datasets(cfg, allow_val_fallback=False)
+    assert len(train_ok) == 1
+    ok_manifest = build_dataset_manifest(train_ok, val_ok, assert_no_overlap=True)
+    assert ok_manifest["train_val_overlap_count"] == 0
+
+
+def test_repro_manifest_and_per_image_miou() -> None:
+    class _DummyDS:
+        def __init__(self, ids: Sequence[str]) -> None:
+            self.sample_ids = list(ids)
+
+        def __len__(self) -> int:
+            return len(self.sample_ids)
+
+    tr_clean = _DummyDS([f"train:{i}" for i in range(12)])
+    va_clean = _DummyDS([f"val:{i}" for i in range(8)])
+    m_clean = build_dataset_manifest(
+        tr_clean, va_clean, extra={"precision": "bf16", "num_windows": 16}, assert_no_overlap=True
+    )
+    assert m_clean["train_samples"] == 12
+    assert m_clean["val_samples"] == 8
+    assert m_clean["train_val_overlap_count"] == 0
+    assert len(m_clean["train_ids_sha256"]) == 64
+    assert len(m_clean["val_ids_sha256"]) == 64
+    assert m_clean["train_sample_ids_preview"]["first_5"] == [f"train:{i}" for i in range(5)]
+    assert m_clean["train_sample_ids_preview"]["last_5"] == [f"train:{i}" for i in range(7, 12)]
+    assert m_clean["precision"] == "bf16" and m_clean["num_windows"] == 16
+    assert isinstance(m_clean["gpu_name"], str) and isinstance(m_clean["torch_version"], str)
+    assert isinstance(m_clean["git_commit"], str) and len(m_clean["git_commit"]) > 0
+
+    # Overlapping sets detected accurately (>0) and blocked when assert_no_overlap=True
+    tr_leak = _DummyDS(["img_a", "img_b", "img_c"])
+    va_leak = _DummyDS(["img_b", "img_c", "img_d"])
+    m_leak = build_dataset_manifest(tr_leak, va_leak, assert_no_overlap=False)
+    assert m_leak["train_val_overlap_count"] == 2
+    asserted = False
+    try:
+        build_dataset_manifest(tr_leak, va_leak, assert_no_overlap=True)
+    except AssertionError:
+        asserted = True
+    assert asserted, "Expected AssertionError when assert_no_overlap=True on overlapping train/val IDs"
+
+    # Per-image mIoU exact checks on synthetic masks
+    target = torch.tensor([[0, 0, 1, 1], [255, 255, 0, 255]], dtype=torch.long)
+    # Perfect match (ignoring 255) -> 100.0
+    assert abs(compute_per_image_miou(target.clone(), target, num_classes=4, ignore_index=255) - 100.0) < 1e-6
+
+    # Partial match: valid target pixels are [0, 0, 1, 1, 0]; preds on valid are [0, 0, 0, 1, 0]
+    # Class 0: TP=3, FP=1, FN=0 -> IoU = 3/4 = 0.75
+    # Class 1: TP=1, FP=0, FN=1 -> IoU = 1/2 = 0.50
+    # Classes 2,3 absent from union -> excluded; mean = (0.75 + 0.50) / 2 * 100 = 62.5
+    pred = torch.tensor([[0, 0, 0, 1], [2, 3, 0, 1]], dtype=torch.long)
+    miou = compute_per_image_miou(pred, target, num_classes=4, ignore_index=255)
+    assert abs(miou - 62.5) < 1e-4, f"Expected 62.5, got {miou}"
+
+    # All-ignore target -> 0.0
+    all_ign = torch.full((4, 4), 255, dtype=torch.long)
+    assert compute_per_image_miou(torch.zeros((4, 4), dtype=torch.long), all_ign, num_classes=4, ignore_index=255) == 0.0
+
+
+def _run_all_tests() -> int:
+    tests = [
+        test_sparse_window_gather_scatter_exact,
+        test_uncertainty_router_budget_and_mask,
+        test_georecvit_inner_and_outer_end_to_end,
+        test_dinov3_only_and_b2b_self_recursion,
+        test_georecvit_bidirectional_a2b_recursion,
+        test_sam2_576d_4x4_window_routing_and_zero_native_drift,
+        test_loveda_missing_train_raises_without_fallback,
+        test_repro_manifest_and_per_image_miou,
+    ]
+    failed = 0
+    for fn in tests:
+        try:
+            fn()
+            print(f"PASS: {fn.__name__}", flush=True)
+        except Exception as exc:
+            failed += 1
+            print(f"FAIL: {fn.__name__} -> {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+    passed = len(tests) - failed
+    print(f"Summary: {passed}/{len(tests)} PASSED", flush=True)
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(_run_all_tests())

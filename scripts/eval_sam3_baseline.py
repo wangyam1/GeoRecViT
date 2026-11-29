@@ -22,7 +22,7 @@ from tqdm import tqdm
 
 from georecvit.data import build_rs_datasets, load_yaml_config
 from georecvit.models import SAM3RecursiveBackbone
-from georecvit.utils import SegmentationMeter
+from georecvit.utils import SegmentationMeter, build_dataset_manifest
 
 
 def parse_args() -> argparse.Namespace:
@@ -75,6 +75,13 @@ def main() -> None:
         cache_dir=args.cache_dir,
         max_train_samples=4,  # tiny train handle, unused
         max_val_samples=max_val,
+        allow_val_fallback=True,
+    )
+    manifest = build_dataset_manifest(
+        None,
+        val_ds,
+        extra={"dataset": ds_cfg["name"], "precision": args.precision},
+        assert_no_overlap=False,
     )
     print(
         f"[baseline0] Dataset={ds_cfg['name']}, val_len={len(val_ds)}, "
@@ -138,6 +145,7 @@ def main() -> None:
 
     report = {
         "dataset": ds_cfg["name"],
+        "manifest": manifest,
         "num_val_images": num_images,
         "label_offset": val_ds.label_offset,
         "avg_latency_ms": avg_ms,

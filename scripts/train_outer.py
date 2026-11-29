@@ -32,6 +32,8 @@ from georecvit.models import (
 )
 from georecvit.utils import (
     SegmentationMeter,
+    build_dataset_manifest,
+    compute_per_image_miou,
     extract_boundary_mask,
     load_georecvit_links,
     save_georecvit_links,
@@ -104,6 +106,8 @@ def evaluate(
         if num_rounds > 1
         else None
     )
+    per_img_miou = {f"R={r + 1}": [] for r in range(num_rounds)}
+    per_img_bnd_miou = {f"R={r + 1}": [] for r in range(num_rounds)}
     t_total = 0.0
     n_img = 0
     for batch in tqdm(val_loader, desc=f"Val(R={num_rounds},M={top_m_windows})", leave=False):
@@ -140,6 +144,14 @@ def evaluate(
             boundary_meters[r].update(pred, boundary_targets)
             if active_meters is not None and union_active is not None:
                 active_meters[r].update(pred, union_active)
+            rk = f"R={r + 1}"
+            for b in range(pred.shape[0]):
+                per_img_miou[rk].append(
+                    compute_per_image_miou(pred[b], masks[b], len(class_names), ignore_index)
+                )
+                per_img_bnd_miou[rk].append(
+                    compute_per_image_miou(pred[b], boundary_targets[b], len(class_names), ignore_index)
+                )
 
     per_round = [m.compute() for m in meters]
     boundary_per_round_miou = [m.compute()["mIoU"] for m in boundary_meters]
@@ -151,6 +163,8 @@ def evaluate(
         "per_round_mIoU": [r["mIoU"] for r in per_round],
         "boundary_per_round_mIoU": boundary_per_round_miou,
         "active_window_per_round_mIoU": active_per_round_miou,
+        "per_image_by_round_mIoU": per_img_miou,
+        "per_image_by_round_bnd_mIoU": per_img_bnd_miou,
         "avg_val_latency_ms": round(1000.0 * t_total / max(n_img, 1), 2),
         "per_round": per_round,
     }
@@ -247,14 +261,35 @@ def main() -> None:
         model.freeze_round1_anchor()
         print("[outer] Froze Round-1 anchor (sat_outer_link, inner_link, readout) for Stage 2b recursion!", flush=True)
 
+    param_info = model.count_parameters()
     print(f"[outer] Model config: {model_cfg}", flush=True)
-    print(f"[outer] Params: {model.count_parameters()}", flush=True)
+    print(f"[outer] Params: {param_info}", flush=True)
 
     train_ds, val_ds = build_rs_datasets(
         cfg,
         cache_dir=args.cache_dir,
         max_train_samples=(args.max_train_samples if args.max_train_samples > 0 else None),
         max_val_samples=(args.max_val_samples if args.max_val_samples > 0 else None),
+    )
+    num_windows = (
+        (sam3_wrapper.grid_hw[0] // sam3_wrapper.window_size)
+        * (sam3_wrapper.grid_hw[1] // sam3_wrapper.window_size)
+    )
+    manifest = build_dataset_manifest(
+        train_ds,
+        val_ds,
+        extra={
+            "dataset": ds_cfg["name"],
+            "expert_a": args.expert_a,
+            "precision": args.precision,
+            "num_rounds": num_rounds,
+            "top_m_windows": top_m,
+            "num_windows": num_windows,
+            "params": param_info,
+            "seed": args.seed,
+            "args": vars(args),
+        },
+        assert_no_overlap=True,
     )
     train_loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True, num_workers=2, pin_memory=True, drop_last=True
@@ -305,6 +340,9 @@ def main() -> None:
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
     best_miou = -1.0
+    best_epoch = 0
+    best_per_image_miou: dict = {}
+    best_per_image_bnd_miou: dict = {}
     history = []
 
     t0 = time.time()
@@ -373,10 +411,22 @@ def main() -> None:
 
         if cur_miou > best_miou:
             best_miou = cur_miou
+            best_epoch = ep
+            best_per_image_miou = val_res["per_image_by_round_mIoU"]
+            best_per_image_bnd_miou = val_res["per_image_by_round_bnd_mIoU"]
             save_georecvit_links(model, save_dir, tag="best", extra_meta=rec)
         save_georecvit_links(model, save_dir, tag="last", extra_meta=rec)
         with open(save_dir / "train_history.json", "w", encoding="utf-8") as f:
             json.dump(history, f, indent=2)
+        manifest_out = {
+            **manifest,
+            "best_epoch": best_epoch,
+            "best_val_mIoU": best_miou,
+            "per_image_by_round_mIoU": best_per_image_miou,
+            "per_image_by_round_bnd_mIoU": best_per_image_bnd_miou,
+        }
+        with open(save_dir / "train_manifest.json", "w", encoding="utf-8") as f:
+            json.dump(manifest_out, f, indent=2)
 
     print(f"[outer] Done! Best val mIoU = {best_miou:.2f}%", flush=True)
 
