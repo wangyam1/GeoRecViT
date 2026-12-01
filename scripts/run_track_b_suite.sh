@@ -2,7 +2,7 @@
 # =============================================================================
 # GeoRecViT — Track B Minimal P0-Resolving GPU Experiment Suite (1x L4/A100 bf16)
 # =============================================================================
-# Executes GPT-6.2-Astra's Track B roadmap (B1-B5) cleanly and reproducibly:
+# Executes the controlled Track B ablation suite (B1-B5) cleanly and reproducibly:
 #   - Full sample ID manifests & zero-overlap assertions across train / dev / official val
 #   - Internal train/dev split selection (`DEV_FRAC`, default 0.10) + single official val eval
 #   - Per-tile integer [C, C] confusion matrices (full + 4px GT boundary band) for cluster bootstrap
