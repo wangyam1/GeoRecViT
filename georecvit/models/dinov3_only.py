@@ -341,3 +341,166 @@ class DINOv3OnlySegmenter(nn.Module):
             "active_ratios": active_ratios,
             "active_masks_hi": active_masks_hi,
         }
+
+
+class DINOv3MultiLayerFPNSegmenter(nn.Module):
+    """Frozen DINOv3 multi-layer ViT-UPerNet / FPN decoder (layers `[5, 11, 17, 23]`).
+
+    Strong single-backbone control matching standard frozen-ViT dense segmentation heads:
+    extracts 4 intermediate normalized ViT grids, builds a 4-scale pyramid (`4x, 2x, 1x, 0.5x`),
+    applies a 4-bin Pyramid Pooling Module (PPM) on the deepest scale, fuses top-down via FPN,
+    and outputs high-resolution logits `[B, C, out_size, out_size]` (~7.0M params at h=256).
+    """
+
+    def __init__(
+        self,
+        dinov3_expert: nn.Module,
+        num_classes: int,
+        hidden_dim: int = 256,
+        out_size: int = 256,
+        layer_indices: tuple[int, ...] = (5, 11, 17, 23),
+    ) -> None:
+        super().__init__()
+        self.dinov3_expert = dinov3_expert
+        self.num_classes = int(num_classes)
+        self.hidden_dim = int(hidden_dim)
+        self.out_size = int(out_size)
+        self.layer_indices = tuple(int(i) for i in layer_indices)
+        sat_dim = int(getattr(dinov3_expert, "embed_dim", 1024))
+        h = self.hidden_dim
+
+        self.lat_projs = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv2d(sat_dim, h, kernel_size=1, bias=False),
+                    nn.GroupNorm(8, h),
+                    nn.GELU(),
+                )
+                for _ in range(4)
+            ]
+        )
+        # Scale adapters: layer 5 -> 4x (256^2 from 64^2), layer 11 -> 2x (128^2), layer 17 -> 1x (64^2), layer 23 -> 0.5x (32^2)
+        self.up_l0 = nn.Sequential(
+            nn.ConvTranspose2d(h, h, kernel_size=2, stride=2, bias=False),
+            nn.GroupNorm(8, h),
+            nn.GELU(),
+            nn.ConvTranspose2d(h, h, kernel_size=2, stride=2, bias=False),
+            nn.GroupNorm(8, h),
+            nn.GELU(),
+        )
+        self.up_l1 = nn.Sequential(
+            nn.ConvTranspose2d(h, h, kernel_size=2, stride=2, bias=False),
+            nn.GroupNorm(8, h),
+            nn.GELU(),
+        )
+        self.down_l3 = nn.AvgPool2d(kernel_size=2, stride=2)
+
+        # Pyramid Pooling Module (UPerNet PPM: bins 1, 2, 3, 6)
+        ppm_dim = h // 4
+        ppm_gn = next((g for g in (8, 4, 2, 1) if ppm_dim % g == 0 and (ppm_dim // g) >= 2), 1)
+        self.ppm_bins = (1, 2, 3, 6)
+        self.ppm_stages = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.AdaptiveAvgPool2d(b),
+                    nn.Conv2d(h, ppm_dim, kernel_size=1, bias=False),
+                    nn.GroupNorm(ppm_gn, ppm_dim),
+                    nn.GELU(),
+                )
+                for b in self.ppm_bins
+            ]
+        )
+        self.ppm_bottleneck = nn.Sequential(
+            nn.Conv2d(h + ppm_dim * len(self.ppm_bins), h, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, h),
+            nn.GELU(),
+        )
+
+        # FPN smoothing convs for scales 0..2
+        self.fpn_convs = nn.ModuleList(
+            [
+                nn.Sequential(
+                    nn.Conv2d(h, h, kernel_size=3, padding=1, bias=False),
+                    nn.GroupNorm(8, h),
+                    nn.GELU(),
+                )
+                for _ in range(3)
+            ]
+        )
+        self.fpn_bottleneck = nn.Sequential(
+            nn.Conv2d(h * 4, h, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(8, h),
+            nn.GELU(),
+            nn.Dropout2d(0.1),
+        )
+        self.cls_head = nn.Conv2d(h, self.num_classes, kernel_size=1)
+
+    def train(self, mode: bool = True) -> "DINOv3MultiLayerFPNSegmenter":
+        super().train(mode)
+        self.dinov3_expert.eval()
+        return self
+
+    def trainable_parameters(self) -> List[nn.Parameter]:
+        return [p for p in self.parameters() if p.requires_grad]
+
+    def count_parameters(self) -> Dict[str, int]:
+        total = sum(p.numel() for p in self.parameters())
+        trainable = sum(p.numel() for p in self.trainable_parameters())
+        return {
+            "total_params": total,
+            "trainable_params": trainable,
+            "frozen_params": total - trainable,
+        }
+
+    def forward(
+        self,
+        images_01: torch.Tensor,
+        num_rounds: Optional[int] = None,
+        top_m_windows: Optional[int] = None,
+    ) -> Dict[str, object]:
+        raw_maps = self.dinov3_expert.forward_multilayer(images_01, layer_indices=self.layer_indices)
+        c0, c1, c2, c3 = [proj(m.float()) for proj, m in zip(self.lat_projs, raw_maps)]
+
+        s0 = self.up_l0(c0)
+        s1 = self.up_l1(c1)
+        s2 = c2
+        s3 = self.down_l3(c3)
+
+        H3, W3 = s3.shape[-2:]
+        ppm_outs = [s3] + [
+            F.interpolate(stage(s3), size=(H3, W3), mode="bilinear", align_corners=False)
+            for stage in self.ppm_stages
+        ]
+        p3 = self.ppm_bottleneck(torch.cat(ppm_outs, dim=1))
+        p2 = s2 + F.interpolate(p3, size=s2.shape[-2:], mode="bilinear", align_corners=False)
+        p1 = s1 + F.interpolate(p2, size=s1.shape[-2:], mode="bilinear", align_corners=False)
+        p0 = s0 + F.interpolate(p1, size=s0.shape[-2:], mode="bilinear", align_corners=False)
+
+        f0 = self.fpn_convs[0](p0)
+        f1 = self.fpn_convs[1](p1)
+        f2 = self.fpn_convs[2](p2)
+        f3 = p3
+
+        target_hw = f0.shape[-2:]
+        fused = self.fpn_bottleneck(
+            torch.cat(
+                [
+                    f0,
+                    F.interpolate(f1, size=target_hw, mode="bilinear", align_corners=False),
+                    F.interpolate(f2, size=target_hw, mode="bilinear", align_corners=False),
+                    F.interpolate(f3, size=target_hw, mode="bilinear", align_corners=False),
+                ],
+                dim=1,
+            )
+        )
+        logits = self.cls_head(fused)
+        if logits.shape[-2:] != (self.out_size, self.out_size):
+            logits = F.interpolate(
+                logits, size=(self.out_size, self.out_size), mode="bilinear", align_corners=False
+            )
+        return {
+            "round_logits": [logits],
+            "final_logits": logits,
+            "active_ratios": [1.0],
+            "active_masks_hi": [],
+        }

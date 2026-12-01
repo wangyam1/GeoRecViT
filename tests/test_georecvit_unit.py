@@ -1131,6 +1131,134 @@ def test_per_tile_confusion_matrix_matches_global_meter() -> None:
     assert bnd_from_tiles == bnd_from_meter, f"Boundary mismatch: {bnd_from_tiles} vs {bnd_from_meter}"
 
 
+def test_gate1_attribution_controls() -> None:
+    """Verify all Gate 1 CVPR causal attribution controls:
+    1) Late-Concat Only (use_mid_injection=False, use_inner_link=False, use_direct_sat_readout=True)
+    2) Mid-Only (use_mid_injection=True, use_inner_link=True, use_direct_sat_readout=False)
+    3) SAM2-only (use_dinov3=False, use_inner_link=False)
+    4) DINOv3 Multi-Layer FPN/UPerNet decoder (4 frozen layers -> multiscale PPM+FPN)
+    5) SAM2 input_bottleneck_res (512->1024 bandwidth control)
+    """
+    from georecvit.models import DINOv3MultiLayerFPNSegmenter
+
+    torch.manual_seed(7)
+    sam_mock = _MockSAM2Wrapper(pe_dim=64, d_model=32, grid=16, window_size=4)
+    dino_mock = _MockDINOv3Expert(sat_dim=64, grid=16, patch_grid=8)
+    imgs = torch.rand(1, 3, 32, 32)
+    prompts = ["bg", "building", "road", "water"]
+
+    # 1. Late-Concat Only: NO sat_outer_link, NO inner_link, YES direct F_sat into readout
+    cfg_late = GeoRecViTConfig(
+        num_classes=4,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=1,
+        sparse_top_windows=4,
+        use_sam3_detr=False,
+        use_dinov3=True,
+        use_inner_link=False,
+        use_feedback_loop=False,
+        use_mid_injection=False,
+        use_direct_sat_readout=True,
+    )
+    m_late = GeoRecViT(sam_mock, dino_mock, cfg_late)
+    assert m_late.sat_outer_link is None and m_late.inner_link is None
+    out_late = m_late(imgs, prompts, num_rounds=1)
+    assert out_late["final_logits"].shape == (1, 4, 32, 32)
+    out_late["final_logits"].sum().backward()
+    assert m_late.readout.sat_to_fpn[0].weight.grad is not None
+    assert float(m_late.readout.sat_to_fpn[0].weight.grad.abs().sum()) > 0.0
+
+    # 2. Mid-Only: YES sat_outer_link + inner_link, NO direct F_sat into readout
+    cfg_mid = GeoRecViTConfig(
+        num_classes=4,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=1,
+        sparse_top_windows=4,
+        use_sam3_detr=False,
+        use_dinov3=True,
+        use_inner_link=True,
+        use_feedback_loop=False,
+        use_mid_injection=True,
+        use_direct_sat_readout=False,
+    )
+    m_mid = GeoRecViT(sam_mock, dino_mock, cfg_mid)
+    assert m_mid.sat_outer_link is not None and m_mid.inner_link is not None
+    out_mid = m_mid(imgs, prompts, num_rounds=1)
+    assert out_mid["final_logits"].shape == (1, 4, 32, 32)
+    out_mid["final_logits"].sum().backward()
+    assert any(p.grad is not None and float(p.grad.abs().sum()) > 0.0 for p in m_mid.sat_outer_link.parameters())
+    # Direct sat_to_fpn path receives zero grad when use_direct_sat_readout=False
+    assert m_mid.readout.sat_to_fpn[0].weight.grad is None
+
+    # 3. SAM2-only: NO dinov3, NO sat_outer_link, NO inner_link
+    cfg_sam_only = GeoRecViTConfig(
+        num_classes=4,
+        pe_dim=64,
+        sat_dim=64,
+        decoder_dim=32,
+        window_size=4,
+        num_recursive_rounds=1,
+        sparse_top_windows=4,
+        use_sam3_detr=False,
+        use_dinov3=False,
+        use_inner_link=False,
+        use_feedback_loop=False,
+    )
+    m_sam = GeoRecViT(sam_mock, None, cfg_sam_only)
+    assert m_sam.dinov3_expert is None and m_sam.sat_outer_link is None and m_sam.inner_link is None
+    out_sam = m_sam(imgs, prompts, num_rounds=1)
+    assert out_sam["final_logits"].shape == (1, 4, 32, 32)
+    out_sam["final_logits"].sum().backward()
+    assert m_sam.readout.class_residual.weight.grad is not None
+
+    # 4. DINOv3 Multi-Layer FPN/UPerNet decoder
+    class _DummyMultiLayerDINO(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_dim = 64
+            self.register_buffer("pixel_mean", torch.zeros(1, 3, 1, 1))
+            self.register_buffer("pixel_std", torch.ones(1, 3, 1, 1))
+
+        def forward_multilayer(self, x: torch.Tensor, layer_indices=(5, 11, 17, 23)):
+            B = x.shape[0]
+            return tuple(torch.randn(B, 64, 8, 8, device=x.device) for _ in layer_indices)
+
+    ml_seg = DINOv3MultiLayerFPNSegmenter(
+        dinov3_expert=_DummyMultiLayerDINO(),
+        num_classes=4,
+        hidden_dim=32,
+        out_size=64,
+    )
+    out_ml = ml_seg(imgs)
+    assert out_ml["final_logits"].shape == (1, 4, 64, 64)
+    assert len(out_ml["round_logits"]) == 1
+    out_ml["final_logits"].sum().backward()
+    assert ml_seg.cls_head.weight.grad is not None and ml_seg.count_parameters()["trainable_params"] > 0
+
+    # 5. SAM2 input_bottleneck_res sanity check (downsample + upsample lowers high-freq variance)
+    from georecvit.models.sam2_wrapper import SAM2RecursiveBackbone
+    dummy_bb = nn.Module()
+    dummy_bb.weight = nn.Parameter(torch.zeros(1))
+    stub = object.__new__(SAM2RecursiveBackbone)
+    nn.Module.__init__(stub)
+    stub.backbone = dummy_bb
+    stub.resolution = 64
+    stub.input_bottleneck_res = 16
+    stub.register_buffer("pixel_mean", torch.zeros(1, 3, 1, 1))
+    stub.register_buffer("pixel_std", torch.ones(1, 3, 1, 1))
+    checker = torch.zeros(1, 3, 64, 64)
+    checker[:, :, ::2, ::2] = 1.0
+    out_blur = stub.preprocess_images(checker)
+    assert out_blur.shape == (1, 3, 64, 64)
+    assert float(out_blur.std()) < float(checker.std()) * 0.5
+
+
 def _run_all_tests() -> int:
     tests = [
         test_sparse_window_gather_scatter_exact,
@@ -1146,6 +1274,7 @@ def _run_all_tests() -> int:
         test_checkpoint_verify_expected_modules_and_eval_auto_restore,
         test_split_train_dev_dataset_and_full_id_manifest,
         test_per_tile_confusion_matrix_matches_global_meter,
+        test_gate1_attribution_controls,
     ]
     failed = 0
     for fn in tests:

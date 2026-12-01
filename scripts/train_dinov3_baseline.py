@@ -24,7 +24,7 @@ from tqdm import tqdm
 
 from georecvit.data import build_rs_datasets, load_yaml_config
 from georecvit.losses import MultiRoundSegmentationLoss
-from georecvit.models import DINOv3Expert, DINOv3OnlySegmenter
+from georecvit.models import DINOv3Expert, DINOv3MultiLayerFPNSegmenter, DINOv3OnlySegmenter
 from georecvit.utils import (
     SegmentationMeter,
     build_dataset_manifest,
@@ -55,6 +55,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--weight_decay", type=float, default=0.01)
     p.add_argument("--hidden_dim", type=int, default=256)
+    p.add_argument("--dinov3_resolution", type=int, default=0, help="Override DINOv3 input resolution (e.g. 1024; 0 uses yaml default 512)")
+    p.add_argument("--out_size", type=int, default=288, help="Output logit grid size (288 default; 256 matches SAM 2.1 native logit grid)")
+    p.add_argument("--decoder_type", type=str, default="aspp", choices=["aspp", "multilayer_fpn"], help="Single-layer ASPP vs 4-layer ViT-UPerNet/FPN decoder")
+    p.add_argument("--target_grid_size", type=int, default=0, help="Target feature grid for ASPP (0 = auto: 64 for res>=1024 else 72)")
     p.add_argument("--max_train_samples", type=int, default=-1)
     p.add_argument("--max_val_samples", type=int, default=-1)
     p.add_argument("--dev_val_fraction", type=float, default=0.0, help="If >0 (e.g. 0.10), hold out deterministic internal dev split from train for best-checkpoint selection and evaluate official val ONCE at end")
@@ -185,22 +189,33 @@ def main() -> None:
     amp_dtype = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.precision]
     use_amp = device.type == "cuda" and args.precision != "fp32"
 
+    dinov3_res = int(args.dinov3_resolution) if int(args.dinov3_resolution) > 0 else int(ds_cfg.get("dinov3_resolution", 512))
+    t_grid = int(args.target_grid_size) if int(args.target_grid_size) > 0 else (64 if dinov3_res >= 1024 else 72)
     dinov3 = DINOv3Expert(
         model_path=args.dinov3_dir,
-        input_size=int(ds_cfg.get("dinov3_resolution", 512)),
+        input_size=dinov3_res,
+        target_grid_hw=(t_grid, t_grid),
         split_layer_idx=int(args.dinov3_split_layer),
         use_grad_checkpoint=True,
         dtype=amp_dtype if use_amp else torch.float32,
     )
-    model = DINOv3OnlySegmenter(
-        dinov3_expert=dinov3,
-        num_classes=int(ds_cfg["num_classes"]),
-        hidden_dim=args.hidden_dim,
-        out_size=288,
-        num_rounds=args.num_rounds,
-        top_m_windows=args.top_m_windows,
-        anchor_perturb_prob=args.anchor_perturb_prob,
-    ).to(device)
+    if args.decoder_type == "multilayer_fpn":
+        model = DINOv3MultiLayerFPNSegmenter(
+            dinov3_expert=dinov3,
+            num_classes=int(ds_cfg["num_classes"]),
+            hidden_dim=args.hidden_dim,
+            out_size=int(args.out_size),
+        ).to(device)
+    else:
+        model = DINOv3OnlySegmenter(
+            dinov3_expert=dinov3,
+            num_classes=int(ds_cfg["num_classes"]),
+            hidden_dim=args.hidden_dim,
+            out_size=int(args.out_size),
+            num_rounds=args.num_rounds,
+            top_m_windows=args.top_m_windows,
+            anchor_perturb_prob=args.anchor_perturb_prob,
+        ).to(device)
     if args.anchor_ckpt:
         ckpt = torch.load(args.anchor_ckpt, map_location="cpu")
         state = ckpt.get("decoder", ckpt)
@@ -248,6 +263,14 @@ def main() -> None:
             "seed": args.seed,
             "precision": args.precision,
             "hidden_dim": int(args.hidden_dim),
+            "decoder_type": args.decoder_type,
+            "dinov3_resolution": dinov3_res,
+            "target_grid_size": t_grid,
+            "out_size": int(args.out_size),
+            "dinov3_pixel_mean": [round(float(x), 6) for x in dinov3.pixel_mean.view(-1).tolist()],
+            "dinov3_pixel_std": [round(float(x), 6) for x in dinov3.pixel_std.view(-1).tolist()],
+            "params": param_info,
+            "torch_version": torch.__version__,
             "selection_split": select_split,
             "dev_val_fraction": float(args.dev_val_fraction),
             "args": vars(args),

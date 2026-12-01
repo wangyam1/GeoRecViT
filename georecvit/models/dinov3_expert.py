@@ -235,3 +235,39 @@ class DINOv3Expert(nn.Module):
         h_p = pixel_values.shape[-2] // self.patch_size
         w_p = pixel_values.shape[-1] // self.patch_size
         return self._tokens_to_grid(tokens, h_p, w_p)
+
+    def _tokens_to_native_map(self, tokens: torch.Tensor, h_p: int, w_p: int) -> torch.Tensor:
+        B, N, C = tokens.shape
+        prefix = N - h_p * w_p
+        if prefix < 0:
+            side = int(math.sqrt(N))
+            spatial = tokens[:, -side * side :, :]
+            h_p = w_p = side
+        else:
+            spatial = tokens[:, prefix:, :]
+        return spatial.view(B, h_p, w_p, C).permute(0, 3, 1, 2).contiguous()
+
+    @torch.no_grad()
+    def forward_multilayer(
+        self,
+        images_01: torch.Tensor,
+        layer_indices: Tuple[int, ...] = (5, 11, 17, 23),
+    ) -> Tuple[torch.Tensor, ...]:
+        """Extract normalized native-grid `[B, C, h_p, w_p]` maps from multiple frozen ViT layers."""
+        pixel_values = self._preprocess(images_01)
+        outputs = self.backbone(pixel_values=pixel_values, output_hidden_states=True)
+        h_p = pixel_values.shape[-2] // self.patch_size
+        w_p = pixel_values.shape[-1] // self.patch_size
+        hidden_states = outputs.hidden_states
+        norm_fn = getattr(self.backbone, "norm", None) or getattr(self.backbone, "layernorm", None)
+        maps = []
+        for idx in layer_indices:
+            clamped = min(max(0, int(idx)), self.num_layers - 1)
+            if clamped == self.num_layers - 1:
+                tok = outputs.last_hidden_state
+            else:
+                tok = hidden_states[clamped + 1]
+                if norm_fn is not None:
+                    tok = norm_fn(tok)
+            maps.append(self._tokens_to_native_map(tok, h_p, w_p))
+        return tuple(maps)

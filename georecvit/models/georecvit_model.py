@@ -51,6 +51,8 @@ class GeoRecViTConfig:
     anchor_perturb_prob: float = 0.0
     decoder_only_recursion: bool = False
     disable_cspr: bool = False
+    use_mid_injection: bool = True
+    use_direct_sat_readout: bool = True
 
 
 class MultiScaleFPNFusion(nn.Module):
@@ -405,7 +407,7 @@ class GeoRecViT(nn.Module):
         self.dinov3_expert = dinov3_expert if config.use_dinov3 else None
         self.cfg = config
 
-        # 1. Cross-expert OuterLink: DINOv3-SAT -> SAM 3 PE-ViT (1024 -> 1024)
+        # 1. Cross-expert OuterLink: DINOv3-SAT -> SAM mid-trunk (omitted in late-concat control)
         self.sat_outer_link = (
             SpatialOuterLink(
                 in_dim=config.sat_dim,
@@ -415,7 +417,7 @@ class GeoRecViT(nn.Module):
                 zero_init_gate=False,
                 init_gate_value=0.1,
             )
-            if config.use_dinov3
+            if (config.use_dinov3 and config.use_mid_injection)
             else None
         )
 
@@ -725,7 +727,7 @@ class GeoRecViT(nn.Module):
 
         for r in range(R):
             if r == 0:
-                if r1_frozen:
+                if r1_frozen or (self.sat_outer_link is None and self.inner_link is None):
                     with torch.no_grad():
                         x_in = self.inner_link(r1_mid) if self.inner_link is not None else r1_mid
                         late_out = self.sam3_wrapper.forward_late_vit(x_in)
@@ -867,10 +869,11 @@ class GeoRecViT(nn.Module):
             if r == 0:
                 sam3_raw_logits = decode_out.sem_logits.detach()
                 H_hi, W_hi = decode_out.fpn_feats[0].shape[-2:]
+                readout_sat = f_sat if self.cfg.use_direct_sat_readout else None
                 if r1_frozen:
                     with torch.no_grad():
-                        if f_sat is not None:
-                            sat_proj = self.readout.sat_to_fpn(f_sat.permute(0, 3, 1, 2).contiguous())
+                        if readout_sat is not None:
+                            sat_proj = self.readout.sat_to_fpn(readout_sat.permute(0, 3, 1, 2).contiguous())
                             cached_sat_up = F.interpolate(
                                 sat_proj, size=(H_hi, W_hi), mode="bilinear", align_corners=False
                             )
@@ -880,14 +883,14 @@ class GeoRecViT(nn.Module):
                             sam3_sem_logits=decode_out.sem_logits,
                             sam3_inst_probs=decode_out.inst_probs,
                             fpn_feats=decode_out.fpn_feats,
-                            sat_feats_grid=f_sat,
+                            sat_feats_grid=readout_sat,
                             class_prototypes=class_prototypes,
                         )
                         if perturb_r1:
                             logits_r = logits_r + 0.25 * torch.randn_like(logits_r)
                 else:
-                    if f_sat is not None:
-                        sat_proj = self.readout.sat_to_fpn(f_sat.permute(0, 3, 1, 2).contiguous())
+                    if readout_sat is not None:
+                        sat_proj = self.readout.sat_to_fpn(readout_sat.permute(0, 3, 1, 2).contiguous())
                         cached_sat_up = F.interpolate(
                             sat_proj, size=(H_hi, W_hi), mode="bilinear", align_corners=False
                         )
@@ -898,7 +901,7 @@ class GeoRecViT(nn.Module):
                         sam3_sem_logits=decode_out.sem_logits,
                         sam3_inst_probs=decode_out.inst_probs,
                         fpn_feats=decode_out.fpn_feats,
-                        sat_feats_grid=f_sat,
+                        sat_feats_grid=readout_sat,
                         class_prototypes=class_prototypes,
                     )
             elif self.sparse_refiner is not None and routing is not None:

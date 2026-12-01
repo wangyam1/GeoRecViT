@@ -44,6 +44,7 @@ class SAM2RecursiveBackbone(nn.Module):
         split_block_idx: Optional[int] = None,
         resolution: int = 1024,
         use_grad_checkpoint: bool = True,
+        input_bottleneck_res: int = 0,
     ) -> None:
         super().__init__()
         self.vision_encoder = vision_encoder
@@ -58,6 +59,7 @@ class SAM2RecursiveBackbone(nn.Module):
         self.neck = self.vision_encoder.neck
         self.num_feature_levels = int(getattr(self.vision_encoder, "num_feature_levels", 3))
         self.resolution = int(resolution)
+        self.input_bottleneck_res = int(input_bottleneck_res)
         self.use_grad_checkpoint = bool(use_grad_checkpoint)
         self.has_detr = False
 
@@ -109,6 +111,7 @@ class SAM2RecursiveBackbone(nn.Module):
         split_block_idx: Optional[int] = None,
         use_grad_checkpoint: bool = True,
         dtype: Optional[torch.dtype] = None,
+        input_bottleneck_res: int = 0,
     ) -> "SAM2RecursiveBackbone":
         """Load frozen SAM 2.1 `vision_encoder` cleanly from HF or ModelScope local dir."""
         from transformers import Sam2Model, Sam2VideoModel
@@ -127,6 +130,7 @@ class SAM2RecursiveBackbone(nn.Module):
             split_block_idx=split_block_idx,
             resolution=resolution,
             use_grad_checkpoint=use_grad_checkpoint,
+            input_bottleneck_res=input_bottleneck_res,
         )
 
     def train(self, mode: bool = True) -> "SAM2RecursiveBackbone":
@@ -135,8 +139,17 @@ class SAM2RecursiveBackbone(nn.Module):
         return self
 
     def preprocess_images(self, images_01: torch.Tensor) -> torch.Tensor:
+        x = images_01.float()
+        if self.input_bottleneck_res > 0:
+            x = F.interpolate(
+                x,
+                size=(self.input_bottleneck_res, self.input_bottleneck_res),
+                mode="bilinear",
+                align_corners=False,
+                antialias=True,
+            )
         x = F.interpolate(
-            images_01.float(),
+            x,
             size=(self.resolution, self.resolution),
             mode="bilinear",
             align_corners=False,

@@ -71,6 +71,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no_detr", action="store_true")
     p.add_argument("--detr_every_round", action="store_true", help="Run full SAM 3 DETR on every round (slower)")
     p.add_argument("--no_inner_link", action="store_true")
+    p.add_argument("--no_mid_injection", action="store_true", help="Gate 1 late-concat control: omit mid-trunk SpatialOuterLink injection into SAM while keeping direct F_sat readout")
+    p.add_argument("--no_direct_sat_readout", action="store_true", help="Gate 1 mid-only control: keep mid-trunk SpatialLink injection while omitting direct F_sat skip into readout")
+    p.add_argument("--sam_input_bottleneck", type=int, default=0, help="Gate 1 bandwidth control: downsample RGB to NxN (e.g. 512) with antialias before resizing to SAM resolution")
+    p.add_argument("--dinov3_resolution", type=int, default=0, help="Optional override for DINOv3 input resolution (0 uses config default)")
     p.add_argument("--dev_val_fraction", type=float, default=0.0, help="If >0 (e.g. 0.10), hold out deterministic internal dev split from train for best.pt selection and evaluate official val ONCE at end")
     p.add_argument("--dev_split_seed", type=int, default=None, help="Optional fixed seed for train/dev split (defaults to --seed)")
     p.add_argument("--epochs", type=int, default=None)
@@ -226,6 +230,7 @@ def main() -> None:
             resolution=1024,
             use_grad_checkpoint=True,
             dtype=amp_dtype if use_amp else torch.float32,
+            input_bottleneck_res=int(args.sam_input_bottleneck),
         )
     else:
         from sam3.model_builder import build_sam3_image_model
@@ -251,10 +256,11 @@ def main() -> None:
             use_grad_checkpoint=True,
             class_chunk_size=args.class_chunk_size,
         )
+    dinov3_res = int(args.dinov3_resolution) if int(args.dinov3_resolution) > 0 else int(ds_cfg.get("dinov3_resolution", 512))
     dinov3 = (
         DINOv3Expert(
             model_path=args.dinov3_dir,
-            input_size=int(ds_cfg.get("dinov3_resolution", 512)),
+            input_size=dinov3_res,
             target_grid_hw=sam3_wrapper.grid_hw,
             split_layer_idx=int(args.dinov3_split_layer),
             use_grad_checkpoint=True,
@@ -281,6 +287,8 @@ def main() -> None:
         anchor_perturb_prob=float(args.anchor_perturb_prob),
         decoder_only_recursion=bool(args.decoder_only_recursion),
         disable_cspr=bool(args.disable_cspr),
+        use_mid_injection=(not args.no_mid_injection),
+        use_direct_sat_readout=(not args.no_direct_sat_readout),
     )
     model = GeoRecViT(sam3_wrapper, dinov3, model_cfg).to(device)
     if args.inner_ckpt:
@@ -355,6 +363,11 @@ def main() -> None:
             "model_config": asdict(model_cfg),
             "params": param_info,
             "seed": args.seed,
+            "dinov3_resolution": dinov3_res if use_dinov3 else None,
+            "dinov3_pixel_mean": [round(float(x), 6) for x in dinov3.pixel_mean.view(-1).tolist()] if dinov3 is not None else None,
+            "dinov3_pixel_std": [round(float(x), 6) for x in dinov3.pixel_std.view(-1).tolist()] if dinov3 is not None else None,
+            "sam_input_bottleneck": int(args.sam_input_bottleneck),
+            "torch_version": torch.__version__,
             "args": vars(args),
         },
         assert_no_overlap=True,
