@@ -53,6 +53,7 @@ class GeoRecViTConfig:
     disable_cspr: bool = False
     use_mid_injection: bool = True
     use_direct_sat_readout: bool = True
+    late_cap_channels: int = 0
 
 
 class MultiScaleFPNFusion(nn.Module):
@@ -100,8 +101,10 @@ class ConceptCalibrationReadout(nn.Module):
         fpn_dim: int = 256,
         sat_dim: int = 1024,
         proto_dim: int = 256,
+        late_cap_channels: int = 0,
     ) -> None:
         super().__init__()
+        self.late_cap_channels = int(late_cap_channels)
         self.fpn_fusion = MultiScaleFPNFusion(fpn_dim)
         self.sat_to_fpn = nn.Sequential(
             nn.Conv2d(sat_dim, fpn_dim, kernel_size=1, bias=False),
@@ -155,6 +158,17 @@ class ConceptCalibrationReadout(nn.Module):
         self.proto_scale = nn.Parameter(torch.tensor(1.0))
         self.logit_temp = nn.Parameter(torch.tensor(6.0))
         self.class_bias = nn.Parameter(torch.zeros(1, num_classes, 1, 1))
+        # Optional capacity-matched late-fusion residual block (created ONLY when late_cap_channels > 0
+        # so default late_cap_channels=0 preserves bit-identical RNG and state_dict).
+        self.cap: Optional[nn.Sequential] = (
+            nn.Sequential(
+                nn.Conv2d(fpn_dim + sat_dim, self.late_cap_channels, kernel_size=1, bias=False),
+                nn.GELU(),
+                nn.Conv2d(self.late_cap_channels, fpn_dim, kernel_size=3, padding=1, bias=False),
+            )
+            if self.late_cap_channels > 0
+            else None
+        )
 
     def forward(
         self,
@@ -165,6 +179,17 @@ class ConceptCalibrationReadout(nn.Module):
         class_prototypes: torch.Tensor,
     ) -> torch.Tensor:
         """Fuse SAM 3 dual-head priors with multi-scale refined ViT + SAT logits -> `[B, C, 288, 288]`."""
+        if self.cap is not None:
+            if sat_feats_grid is None:
+                raise RuntimeError("ConceptCalibrationReadout with late_cap_channels > 0 requires sat_feats_grid.")
+            levels = list(fpn_feats)
+            sat_cap = sat_feats_grid.permute(0, 3, 1, 2).contiguous().to(dtype=levels[-1].dtype)
+            if levels[-1].shape[-2:] != sat_cap.shape[-2:]:
+                raise ValueError(
+                    f"Late-Cap spatial mismatch: fpn[-1]={tuple(levels[-1].shape[-2:])} vs sat={tuple(sat_cap.shape[-2:])}"
+                )
+            levels[-1] = levels[-1] + self.cap(torch.cat([levels[-1], sat_cap], dim=1))
+            fpn_feats = levels
         fpn_normed = self.fpn_fusion(fpn_feats)
         H, W = fpn_normed.shape[-2:]
         if sat_feats_grid is not None:
@@ -449,11 +474,20 @@ class GeoRecViT(nn.Module):
         )
 
         # 5. Text-anchored Open-Vocabulary Concept Calibration Readout (Round 1 anchor)
+        if config.late_cap_channels > 0:
+            if not (config.use_dinov3 and config.use_direct_sat_readout):
+                raise ValueError("late_cap_channels > 0 requires use_dinov3=True and use_direct_sat_readout=True")
+            if config.use_mid_injection or config.use_inner_link:
+                raise ValueError(
+                    "late_cap_channels > 0 is a pure late-fusion control and requires "
+                    "use_mid_injection=False and use_inner_link=False"
+                )
         self.readout = ConceptCalibrationReadout(
             num_classes=config.num_classes,
             fpn_dim=config.decoder_dim,
             sat_dim=config.sat_dim,
             proto_dim=config.decoder_dim,
+            late_cap_channels=config.late_cap_channels,
         )
 
         # 6. Sparse Differential Residual Refinement Head (Rounds r >= 2 error correction)

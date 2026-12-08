@@ -33,11 +33,20 @@ from georecvit.models import (
 )
 from georecvit.utils import (
     SegmentationMeter,
+    assert_expected_norm_buffers,
+    atomic_json_dump,
+    atomic_save_resume_checkpoint,
+    atomic_torch_save,
     build_dataset_manifest,
+    capture_rng_state,
+    collect_runtime_fingerprint,
     compute_confusion_matrix,
     compute_per_image_miou,
     extract_boundary_mask,
+    file_sha256,
+    load_and_verify_resume_checkpoint,
     load_georecvit_links,
+    restore_rng_state,
     save_georecvit_links,
     split_train_dev_dataset,
 )
@@ -73,6 +82,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no_inner_link", action="store_true")
     p.add_argument("--no_mid_injection", action="store_true", help="Gate 1 late-concat control: omit mid-trunk SpatialOuterLink injection into SAM while keeping direct F_sat readout")
     p.add_argument("--no_direct_sat_readout", action="store_true", help="Gate 1 mid-only control: keep mid-trunk SpatialLink injection while omitting direct F_sat skip into readout")
+    p.add_argument("--late_cap_channels", type=int, default=0, help="Capacity-matched late-fusion residual conv width (e.g. 519; 0 disables)")
     p.add_argument("--sam_input_bottleneck", type=int, default=0, help="Gate 1 bandwidth control: downsample RGB to NxN (e.g. 512) with antialias before resizing to SAM resolution")
     p.add_argument("--dinov3_resolution", type=int, default=0, help="Optional override for DINOv3 input resolution (0 uses config default)")
     p.add_argument("--dev_val_fraction", type=float, default=0.0, help="If >0 (e.g. 0.10), hold out deterministic internal dev split from train for best.pt selection and evaluate official val ONCE at end")
@@ -86,6 +96,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--class_chunk_size", type=int, default=2, help="Classes per DETR chunk to cap VRAM")
     p.add_argument("--seed", type=int, default=42, help="Deterministic seed for fair controlled baselines")
+    p.add_argument("--save_resume_ckpt", action="store_true", help="Atomically save and read-back verify full per-epoch resume checkpoint")
+    p.add_argument("--resume_ckpt", type=str, default="", help="Resume training from a verified per-epoch resume checkpoint")
+    p.add_argument("--stop_after_epoch", type=int, default=0, help="Optional early exit after epoch N (for resume verification)")
+    p.add_argument("--allow_synthetic_norm", action="store_true", help="Skip SAT/SAM2 runtime norm assertions (synthetic CPU tests only)")
     return p.parse_args()
 
 
@@ -270,6 +284,19 @@ def main() -> None:
         else None
     )
 
+    if not args.allow_synthetic_norm:
+        norm_info = assert_expected_norm_buffers(
+            dinov3=dinov3,
+            sam2=(sam3_wrapper if args.expert_a == "sam2" else None),
+        )
+    else:
+        norm_info = {
+            "dinov3_pixel_mean": [round(float(x), 6) for x in dinov3.pixel_mean.view(-1).tolist()] if dinov3 is not None else None,
+            "dinov3_pixel_std": [round(float(x), 6) for x in dinov3.pixel_std.view(-1).tolist()] if dinov3 is not None else None,
+            "sam2_pixel_mean": [round(float(x), 6) for x in sam3_wrapper.pixel_mean.view(-1).tolist()] if hasattr(sam3_wrapper, "pixel_mean") else None,
+            "sam2_pixel_std": [round(float(x), 6) for x in sam3_wrapper.pixel_std.view(-1).tolist()] if hasattr(sam3_wrapper, "pixel_std") else None,
+        }
+
     model_cfg = GeoRecViTConfig(
         num_classes=int(ds_cfg["num_classes"]),
         pe_dim=sam3_wrapper.embed_dim,
@@ -289,6 +316,7 @@ def main() -> None:
         disable_cspr=bool(args.disable_cspr),
         use_mid_injection=(not args.no_mid_injection),
         use_direct_sat_readout=(not args.no_direct_sat_readout),
+        late_cap_channels=int(args.late_cap_channels),
     )
     model = GeoRecViT(sam3_wrapper, dinov3, model_cfg).to(device)
     if args.inner_ckpt:
@@ -347,6 +375,31 @@ def main() -> None:
         (sam3_wrapper.grid_hw[0] // sam3_wrapper.window_size)
         * (sam3_wrapper.grid_hw[1] // sam3_wrapper.window_size)
     )
+    runtime_fp = collect_runtime_fingerprint(
+        __file__,
+        model_dirs={
+            "dinov3": args.dinov3_dir if use_dinov3 else "",
+            "sam2": args.sam2_dir if args.expert_a == "sam2" else "",
+        },
+    )
+    sat_readout_executed = bool(model_cfg.use_dinov3 and model_cfg.use_direct_sat_readout)
+    active_r1_params = sum(
+        p.numel()
+        for mname, mod in model.trainable_modules().items()
+        if mname != "router"
+        for pname, p in mod.named_parameters()
+        if p.requires_grad
+        and not (
+            args.expert_a == "sam2"
+            and mname == "readout"
+            and pname in ("sem_scale", "inst_scale")
+        )
+        and not (
+            (not sat_readout_executed)
+            and mname == "readout"
+            and pname.startswith("sat_to_fpn.")
+        )
+    )
     manifest = build_dataset_manifest(
         train_ds,
         official_val_ds,
@@ -362,12 +415,17 @@ def main() -> None:
             "dev_val_fraction": float(args.dev_val_fraction),
             "model_config": asdict(model_cfg),
             "params": param_info,
+            "active_r1_params": int(active_r1_params),
+            "late_cap_channels": int(args.late_cap_channels),
             "seed": args.seed,
             "dinov3_resolution": dinov3_res if use_dinov3 else None,
-            "dinov3_pixel_mean": [round(float(x), 6) for x in dinov3.pixel_mean.view(-1).tolist()] if dinov3 is not None else None,
-            "dinov3_pixel_std": [round(float(x), 6) for x in dinov3.pixel_std.view(-1).tolist()] if dinov3 is not None else None,
+            "dinov3_pixel_mean": norm_info["dinov3_pixel_mean"],
+            "dinov3_pixel_std": norm_info["dinov3_pixel_std"],
+            "sam2_pixel_mean": norm_info["sam2_pixel_mean"],
+            "sam2_pixel_std": norm_info["sam2_pixel_std"],
             "sam_input_bottleneck": int(args.sam_input_bottleneck),
             "torch_version": torch.__version__,
+            "runtime_fingerprint": runtime_fp,
             "args": vars(args),
         },
         assert_no_overlap=True,
@@ -427,15 +485,115 @@ def main() -> None:
 
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
+    split_hashes = {
+        "train_ids_sha256": manifest.get("train_ids_sha256"),
+        "dev_ids_sha256": manifest.get("dev_ids_sha256"),
+        "val_ids_sha256": manifest.get("val_ids_sha256"),
+    }
+    effective_train_fp = {
+        "dataset": ds_cfg["name"],
+        "config_sha256": file_sha256(args.config),
+        "expert_a": args.expert_a,
+        "seed": int(args.seed),
+        "dev_split_seed": int(args.seed if args.dev_split_seed is None else args.dev_split_seed),
+        "dev_val_fraction": float(args.dev_val_fraction),
+        "model_config": asdict(model_cfg),
+        "dinov3_resolution": dinov3_res if use_dinov3 else None,
+        "dinov3_split_layer": int(args.dinov3_split_layer) if use_dinov3 else None,
+        "sam_input_bottleneck": int(args.sam_input_bottleneck),
+        "norm_buffers": norm_info,
+        "weight_shas": runtime_fp["weight_shas"],
+        "train_hparams": {
+            "epochs": int(epochs),
+            "batch_size": int(batch_size),
+            "grad_accum": int(grad_accum),
+            "lr": float(lr),
+            "weight_decay": float(wd),
+            "warmup_ratio": float(t_cfg.get("warmup_ratio", 0.08)),
+            "precision": args.precision,
+            "num_rounds": int(num_rounds),
+            "top_m_windows": int(top_m),
+            "ce_weight": float(t_cfg.get("ce_weight", 1.0)),
+            "dice_weight": float(t_cfg.get("dice_weight", 1.0)),
+            "focal_weight": float(t_cfg.get("focal_weight", 0.5)),
+            "non_last_loss_weight": float(t_cfg.get("non_last_loss_weight", 0.2)),
+            "active_refine_weight": float(args.active_refine_weight),
+            "active_dice_weight": float(args.active_dice_weight),
+            "boundary_weight": float(args.boundary_weight),
+            "freeze_round1_anchor": bool(args.freeze_round1_anchor),
+            "anchor_perturb_prob": float(args.anchor_perturb_prob),
+            "max_train_samples": int(args.max_train_samples),
+            "max_val_samples": int(args.max_val_samples),
+        },
+    }
+    source_version = {
+        "git_commit": runtime_fp["git_commit"],
+        "script_sha256": runtime_fp["script_sha256"],
+    }
+
     best_miou = -1.0
     best_epoch = 0
+    best_state: dict | None = None
+    best_meta: dict | None = None
     best_eval_res: dict | None = None
     best_per_image_miou: dict = {}
     best_per_image_bnd_miou: dict = {}
     history = []
+    opt_steps_done = 0
+    elapsed_prior = 0.0
+    start_epoch = 1
+
+    if args.resume_ckpt:
+        rckpt = load_and_verify_resume_checkpoint(
+            args.resume_ckpt,
+            expected_split_hashes=split_hashes,
+            expected_effective_fingerprint=effective_train_fp,
+            expected_source_version=source_version,
+        )
+        mods = model.trainable_modules()
+        if set(rckpt["model_state"].keys()) != set(mods.keys()):
+            raise RuntimeError(
+                f"Resume module keys mismatch: ckpt={sorted(rckpt['model_state'].keys())} "
+                f"vs model={sorted(mods.keys())}"
+            )
+        for mname, mod in mods.items():
+            mod.load_state_dict(rckpt["model_state"][mname], strict=True)
+        optimizer.load_state_dict(rckpt["optimizer_state"])
+        scheduler.load_state_dict(rckpt["scheduler_state"])
+        scaler.load_state_dict(rckpt["scaler_state"])
+        best_miou = float(rckpt["best_miou"])
+        best_epoch = int(rckpt["best_epoch"])
+        best_state = rckpt["best_state"]
+        best_meta = rckpt.get("best_meta")
+        best_eval_res = rckpt.get("best_eval_res")
+        best_per_image_miou = rckpt.get("best_per_image_miou", {})
+        best_per_image_bnd_miou = rckpt.get("best_per_image_bnd_miou", {})
+        history = list(rckpt["history"])
+        opt_steps_done = int(rckpt["opt_steps_done"])
+        elapsed_prior = float(rckpt.get("elapsed_sec_prior", 0.0))
+        start_epoch = int(rckpt["epoch"]) + 1
+        # Unconditionally overwrite best checkpoint & sidecar meta from verified resume best_state
+        # so pre-existing stale files in save_dir can NEVER mix into official eval or archival.
+        if best_state is None:
+            raise RuntimeError("Resume checkpoint has best_state=None; cannot guarantee consistent best weights.")
+        atomic_torch_save(best_state, save_dir / "georecvit_links_best.pt")
+        rebuilt_meta = {
+            "config": asdict(model_cfg),
+            "param_counts": param_info,
+            "modules": sorted(best_state.keys()),
+        }
+        if best_meta:
+            rebuilt_meta["extra"] = best_meta
+        atomic_json_dump(rebuilt_meta, save_dir / "georecvit_links_best.json")
+        restore_rng_state(rckpt["rng_state"])
+        print(
+            f"[outer] Resumed verified checkpoint from {args.resume_ckpt}: "
+            f"completed_ep={start_epoch - 1}, opt_steps={opt_steps_done}, best_ep={best_epoch} ({best_miou:.2f}%)",
+            flush=True,
+        )
 
     t0 = time.time()
-    for ep in range(1, epochs + 1):
+    for ep in range(start_epoch, epochs + 1):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         loss_acc = 0.0
@@ -470,6 +628,7 @@ def main() -> None:
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
+                opt_steps_done += 1
 
         val_res = evaluate(
             model,
@@ -498,7 +657,8 @@ def main() -> None:
             "val_mF1": val_res["final"]["mF1"],
             "val_OA": val_res["final"]["OA"],
             "per_class_IoU": val_res["final"]["per_class_IoU"],
-            "elapsed_sec": round(time.time() - t0, 1),
+            "opt_steps_done": opt_steps_done,
+            "elapsed_sec": round(elapsed_prior + (time.time() - t0), 1),
         }
         history.append(rec)
         split_tag = "dev_mIoU" if dev_ds is not None else "val_mIoU"
@@ -510,16 +670,24 @@ def main() -> None:
             flush=True,
         )
 
+        cur_state_cpu = {
+            mname: {k: v.detach().cpu().clone() for k, v in mod.state_dict().items()}
+            for mname, mod in model.trainable_modules().items()
+        }
         if cur_miou > best_miou:
             best_miou = cur_miou
             best_epoch = ep
+            best_meta = dict(rec)
+            best_state = {
+                mname: {k: v.clone() for k, v in sd.items()}
+                for mname, sd in cur_state_cpu.items()
+            }
             best_eval_res = val_res
             best_per_image_miou = val_res["per_image_by_round_mIoU"]
             best_per_image_bnd_miou = val_res["per_image_by_round_bnd_mIoU"]
             save_georecvit_links(model, save_dir, tag="best", extra_meta=rec)
         save_georecvit_links(model, save_dir, tag="last", extra_meta=rec)
-        with open(save_dir / "train_history.json", "w", encoding="utf-8") as f:
-            json.dump(history, f, indent=2)
+        atomic_json_dump(history, save_dir / "train_history.json")
         manifest_out = {
             **manifest,
             "best_epoch": best_epoch,
@@ -527,13 +695,52 @@ def main() -> None:
             "per_image_by_round_mIoU": best_per_image_miou,
             "per_image_by_round_bnd_mIoU": best_per_image_bnd_miou,
         }
-        with open(save_dir / "train_manifest.json", "w", encoding="utf-8") as f:
-            json.dump(manifest_out, f, indent=2)
+        atomic_json_dump(manifest_out, save_dir / "train_manifest.json")
+
+        if args.save_resume_ckpt:
+            resume_payload = {
+                "epoch": ep,
+                "opt_steps_done": opt_steps_done,
+                "elapsed_sec_prior": elapsed_prior + (time.time() - t0),
+                "model_state": cur_state_cpu,
+                "best_state": best_state,
+                "best_meta": best_meta,
+                "best_miou": best_miou,
+                "best_epoch": best_epoch,
+                "best_eval_res": best_eval_res if dev_ds is None else None,
+                "best_per_image_miou": best_per_image_miou,
+                "best_per_image_bnd_miou": best_per_image_bnd_miou,
+                "history": history,
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+                "scaler_state": scaler.state_dict(),
+                "rng_state": capture_rng_state(),
+                "split_hashes": split_hashes,
+                "effective_train_fingerprint": effective_train_fp,
+                "config": {
+                    "dataset": ds_cfg["name"],
+                    "seed": args.seed,
+                    "model_config": asdict(model_cfg),
+                    "args": vars(args),
+                },
+                "source_version": source_version,
+            }
+            # Immutable per-epoch filename eliminates concurrent read/replace races
+            atomic_save_resume_checkpoint(resume_payload, save_dir / f"resume_ep{ep}.pt")
+        if args.stop_after_epoch > 0 and ep >= args.stop_after_epoch:
+            print(f"[outer] Early stop after epoch {ep} (--stop_after_epoch={args.stop_after_epoch}).", flush=True)
+            return
 
     final_official_val = best_eval_res
     if dev_ds is not None:
         best_ckpt = save_dir / "georecvit_links_best.pt"
-        load_georecvit_links(model, best_ckpt, strict=False, verify_expected_modules=True)
+        load_georecvit_links(
+            model,
+            best_ckpt,
+            strict=True,
+            verify_expected_modules=True,
+            verify_exact_subkeys=True,
+        )
         final_official_val = evaluate(
             model,
             official_val_loader,
@@ -569,6 +776,8 @@ def main() -> None:
         "dev_val_fraction": float(args.dev_val_fraction),
         "model_config": asdict(model_cfg),
         "params": param_info,
+        "active_r1_params": int(active_r1_params),
+        "opt_steps_done": opt_steps_done,
         "best_epoch": best_epoch,
         "best_selection_mIoU": best_miou,
         "best_val_mIoU": float(final_official_val["final"]["mIoU"]),
@@ -604,16 +813,12 @@ def main() -> None:
             "active_window_per_round_mIoU": final_official_val["active_window_per_round_mIoU"],
             "avg_val_latency_ms": final_official_val["avg_val_latency_ms"],
         }
-    with open(save_dir / "train_manifest.json", "w", encoding="utf-8") as f:
-        json.dump(manifest_final, f, indent=2)
-    with open(save_dir / "train_summary.json", "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+    atomic_json_dump(manifest_final, save_dir / "train_manifest.json")
+    atomic_json_dump(summary, save_dir / "train_summary.json")
 
     if args.output_json:
         out_p = Path(args.output_json)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_p, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
+        atomic_json_dump(summary, out_p)
         print(f"[outer] Saved summary JSON to {out_p}", flush=True)
 
     print(

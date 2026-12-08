@@ -53,6 +53,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--windows_list", type=int, nargs="+", default=[1, 3, 5, 9])
     p.add_argument("--no_dinov3", action="store_true")
     p.add_argument("--no_inner_link", action="store_true", default=None, help="Explicitly disable SpatialInnerLink (overrides checkpoint metadata)")
+    p.add_argument("--no_mid_injection", action="store_true", default=None, help="Explicitly disable mid-trunk SpatialOuterLink (auto-restored from checkpoint metadata if omitted)")
+    p.add_argument("--no_direct_sat_readout", action="store_true", default=None, help="Explicitly disable direct F_sat readout skip (auto-restored from checkpoint metadata if omitted)")
+    p.add_argument("--late_cap_channels", type=int, default=None, help="Capacity-matched late-fusion conv width (auto-restored from checkpoint metadata if omitted)")
     p.add_argument("--bidir_sat_recursion", action="store_true", default=None, help="Explicitly enable bidirectional A<->B recursion (auto-restored from checkpoint metadata if omitted)")
     p.add_argument("--decoder_only_recursion", action="store_true", default=None, help="Explicitly enable decoder-only recursion (auto-restored from checkpoint metadata if omitted)")
     p.add_argument("--disable_cspr", action="store_true", default=None, help="Explicitly disable CSPR in SparseResidualRefinementHead (auto-restored from checkpoint metadata if omitted)")
@@ -111,6 +114,27 @@ def resolve_eval_arch_flags(
     else:
         disable_cspr = False
 
+    if getattr(args, "no_mid_injection", None) is True:
+        use_mid_injection = False
+    elif "use_mid_injection" in meta_cfg:
+        use_mid_injection = bool(meta_cfg["use_mid_injection"])
+    else:
+        use_mid_injection = True
+
+    if getattr(args, "no_direct_sat_readout", None) is True:
+        use_direct_sat_readout = False
+    elif "use_direct_sat_readout" in meta_cfg:
+        use_direct_sat_readout = bool(meta_cfg["use_direct_sat_readout"])
+    else:
+        use_direct_sat_readout = True
+
+    if getattr(args, "late_cap_channels", None) is not None:
+        late_cap_channels = int(args.late_cap_channels)
+    elif "late_cap_channels" in meta_cfg:
+        late_cap_channels = int(meta_cfg["late_cap_channels"])
+    else:
+        late_cap_channels = 0
+
     strict_ckpt_modules = (
         bool(args.strict_ckpt_modules)
         if args.strict_ckpt_modules is not None
@@ -119,6 +143,9 @@ def resolve_eval_arch_flags(
 
     return {
         "use_inner_link": use_inner_link,
+        "use_mid_injection": use_mid_injection,
+        "use_direct_sat_readout": use_direct_sat_readout,
+        "late_cap_channels": late_cap_channels,
         "bidir_sat_recursion": bidir_sat_recursion,
         "decoder_only_recursion": decoder_only_recursion,
         "disable_cspr": disable_cspr,
@@ -194,6 +221,9 @@ def main() -> None:
         detr_round1_only=(not args.detr_every_round) and bool(m_cfg.get("detr_round1_only", True)),
         use_dinov3=use_dinov3,
         use_inner_link=resolved["use_inner_link"],
+        use_mid_injection=resolved["use_mid_injection"],
+        use_direct_sat_readout=resolved["use_direct_sat_readout"],
+        late_cap_channels=resolved["late_cap_channels"],
         use_feedback_loop=(max_r > 1),
         bidir_sat_recursion=resolved["bidir_sat_recursion"],
         decoder_only_recursion=resolved["decoder_only_recursion"],
@@ -206,6 +236,7 @@ def main() -> None:
         args.links_ckpt,
         strict=False,
         verify_expected_modules=resolved["strict_ckpt_modules"],
+        verify_exact_subkeys=resolved["strict_ckpt_modules"],
     )
     expected_modules = sorted(model.trainable_modules().keys())
     missing_modules = [m for m in expected_modules if m not in loaded]

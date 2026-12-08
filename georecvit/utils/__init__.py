@@ -15,6 +15,17 @@ from .repro import (
     split_train_dev_dataset,
     summarize_dataset,
 )
+from .resume import (
+    assert_expected_norm_buffers,
+    atomic_json_dump,
+    atomic_save_resume_checkpoint,
+    atomic_torch_save,
+    capture_rng_state,
+    collect_runtime_fingerprint,
+    file_sha256,
+    load_and_verify_resume_checkpoint,
+    restore_rng_state,
+)
 
 __all__ = [
     "SegmentationMeter",
@@ -28,4 +39,13 @@ __all__ = [
     "compute_per_image_miou",
     "split_train_dev_dataset",
     "summarize_dataset",
+    "assert_expected_norm_buffers",
+    "atomic_json_dump",
+    "atomic_save_resume_checkpoint",
+    "atomic_torch_save",
+    "capture_rng_state",
+    "collect_runtime_fingerprint",
+    "file_sha256",
+    "load_and_verify_resume_checkpoint",
+    "restore_rng_state",
 ]

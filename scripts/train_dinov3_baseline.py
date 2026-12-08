@@ -27,10 +27,19 @@ from georecvit.losses import MultiRoundSegmentationLoss
 from georecvit.models import DINOv3Expert, DINOv3MultiLayerFPNSegmenter, DINOv3OnlySegmenter
 from georecvit.utils import (
     SegmentationMeter,
+    assert_expected_norm_buffers,
+    atomic_json_dump,
+    atomic_save_resume_checkpoint,
+    atomic_torch_save,
     build_dataset_manifest,
+    capture_rng_state,
+    collect_runtime_fingerprint,
     compute_confusion_matrix,
     compute_per_image_miou,
     extract_boundary_mask,
+    file_sha256,
+    load_and_verify_resume_checkpoint,
+    restore_rng_state,
     split_train_dev_dataset,
 )
 
@@ -66,7 +75,34 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--eval_full_val", action="store_true")
     p.add_argument("--precision", type=str, default="bf16", choices=["bf16", "fp16", "fp32"])
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--save_resume_ckpt", action="store_true", help="Atomically save and read-back verify full per-epoch resume checkpoint")
+    p.add_argument("--resume_ckpt", type=str, default="", help="Resume training from a verified per-epoch resume checkpoint")
+    p.add_argument("--stop_after_epoch", type=int, default=0, help="Optional early exit after epoch N (for resume verification)")
+    p.add_argument("--allow_synthetic_norm", action="store_true", help="Skip SAT runtime norm assertions (synthetic CPU tests only)")
     return p.parse_args()
+
+
+def _non_backbone_state(model: torch.nn.Module) -> dict[str, torch.Tensor]:
+    return {
+        k: v.detach().cpu().clone()
+        for k, v in model.state_dict().items()
+        if not k.startswith("dinov3_expert.")
+    }
+
+
+def _load_non_backbone_state_strict(model: torch.nn.Module, state: dict[str, torch.Tensor]) -> None:
+    expected = {k for k in model.state_dict().keys() if not k.startswith("dinov3_expert.")}
+    got = set(state.keys())
+    if expected != got:
+        raise RuntimeError(
+            f"Non-backbone state key mismatch: missing={sorted(expected - got)}, unexpected={sorted(got - expected)}"
+        )
+    res = model.load_state_dict(state, strict=False)
+    bad_missing = [k for k in res.missing_keys if not k.startswith("dinov3_expert.")]
+    if bad_missing or res.unexpected_keys:
+        raise RuntimeError(
+            f"Strict non-backbone load failed: missing={bad_missing}, unexpected={list(res.unexpected_keys)}"
+        )
 
 
 def set_seed(seed: int) -> None:
@@ -199,6 +235,13 @@ def main() -> None:
         use_grad_checkpoint=True,
         dtype=amp_dtype if use_amp else torch.float32,
     )
+    if not args.allow_synthetic_norm:
+        norm_info = assert_expected_norm_buffers(dinov3=dinov3)
+    else:
+        norm_info = {
+            "dinov3_pixel_mean": [round(float(x), 6) for x in dinov3.pixel_mean.view(-1).tolist()],
+            "dinov3_pixel_std": [round(float(x), 6) for x in dinov3.pixel_std.view(-1).tolist()],
+        }
     if args.decoder_type == "multilayer_fpn":
         model = DINOv3MultiLayerFPNSegmenter(
             dinov3_expert=dinov3,
@@ -254,6 +297,20 @@ def main() -> None:
         select_ds = official_val_ds
         select_split = "official_val"
 
+    runtime_fp = collect_runtime_fingerprint(
+        __file__,
+        model_dirs={"dinov3": args.dinov3_dir},
+    )
+    model_cfg_dict = {
+        "decoder_type": args.decoder_type,
+        "hidden_dim": int(args.hidden_dim),
+        "dinov3_resolution": dinov3_res,
+        "dinov3_split_layer": int(args.dinov3_split_layer),
+        "target_grid_size": t_grid,
+        "out_size": int(args.out_size),
+        "num_rounds": int(args.num_rounds),
+        "top_m_windows": int(args.top_m_windows),
+    }
     manifest = build_dataset_manifest(
         train_ds,
         official_val_ds,
@@ -267,10 +324,11 @@ def main() -> None:
             "dinov3_resolution": dinov3_res,
             "target_grid_size": t_grid,
             "out_size": int(args.out_size),
-            "dinov3_pixel_mean": [round(float(x), 6) for x in dinov3.pixel_mean.view(-1).tolist()],
-            "dinov3_pixel_std": [round(float(x), 6) for x in dinov3.pixel_std.view(-1).tolist()],
+            "dinov3_pixel_mean": norm_info["dinov3_pixel_mean"],
+            "dinov3_pixel_std": norm_info["dinov3_pixel_std"],
             "params": param_info,
             "torch_version": torch.__version__,
+            "runtime_fingerprint": runtime_fp,
             "selection_split": select_split,
             "dev_val_fraction": float(args.dev_val_fraction),
             "args": vars(args),
@@ -327,18 +385,103 @@ def main() -> None:
     ignore_index = int(ds_cfg.get("ignore_index", 255))
     save_dir = Path(args.save_dir)
     save_dir.mkdir(parents=True, exist_ok=True)
+    split_hashes = {
+        "train_ids_sha256": manifest.get("train_ids_sha256"),
+        "dev_ids_sha256": manifest.get("dev_ids_sha256"),
+        "val_ids_sha256": manifest.get("val_ids_sha256"),
+    }
+    effective_train_fp = {
+        "dataset": ds_cfg["name"],
+        "config_sha256": file_sha256(args.config),
+        "seed": int(args.seed),
+        "dev_split_seed": int(args.seed if args.dev_split_seed is None else args.dev_split_seed),
+        "dev_val_fraction": float(args.dev_val_fraction),
+        "model_config": model_cfg_dict,
+        "norm_buffers": norm_info,
+        "weight_shas": runtime_fp["weight_shas"],
+        "train_hparams": {
+            "epochs": int(args.epochs),
+            "batch_size": int(args.batch_size),
+            "grad_accum": int(args.grad_accum),
+            "lr": float(args.lr),
+            "weight_decay": float(args.weight_decay),
+            "warmup_ratio": float(t_cfg.get("warmup_ratio", 0.08)),
+            "precision": args.precision,
+            "num_rounds": int(args.num_rounds),
+            "top_m_windows": int(args.top_m_windows),
+            "ce_weight": float(t_cfg.get("ce_weight", 1.0)),
+            "dice_weight": float(t_cfg.get("dice_weight", 1.0)),
+            "focal_weight": float(t_cfg.get("focal_weight", 0.5)),
+            "active_refine_weight": float(args.active_refine_weight),
+            "freeze_round1_anchor": bool(args.freeze_round1_anchor),
+            "anchor_perturb_prob": float(args.anchor_perturb_prob),
+            "max_train_samples": int(args.max_train_samples),
+            "max_val_samples": int(args.max_val_samples),
+        },
+    }
+    source_version = {
+        "git_commit": runtime_fp["git_commit"],
+        "script_sha256": runtime_fp["script_sha256"],
+    }
 
     best_miou = -1.0
     best_epoch = 0
     best_state = None
+    best_meta = None
     best_eval_res: dict | None = None
     best_per_image_val_miou: list = []
     best_per_image_by_round_miou: dict = {}
     best_per_image_by_round_bnd_miou: dict = {}
     history = []
+    opt_steps_done = 0
+    elapsed_prior = 0.0
+    start_epoch = 1
+
+    if args.resume_ckpt:
+        rckpt = load_and_verify_resume_checkpoint(
+            args.resume_ckpt,
+            expected_split_hashes=split_hashes,
+            expected_effective_fingerprint=effective_train_fp,
+            expected_source_version=source_version,
+        )
+        _load_non_backbone_state_strict(model, rckpt["model_state"])
+        optimizer.load_state_dict(rckpt["optimizer_state"])
+        scheduler.load_state_dict(rckpt["scheduler_state"])
+        scaler.load_state_dict(rckpt["scaler_state"])
+        best_miou = float(rckpt["best_miou"])
+        best_epoch = int(rckpt["best_epoch"])
+        best_state = rckpt["best_state"]
+        best_meta = rckpt.get("best_meta")
+        best_eval_res = rckpt.get("best_eval_res")
+        best_per_image_val_miou = list(rckpt.get("best_per_image_val_miou", []))
+        best_per_image_by_round_miou = rckpt.get("best_per_image_by_round_miou", {})
+        best_per_image_by_round_bnd_miou = rckpt.get("best_per_image_by_round_bnd_miou", {})
+        history = list(rckpt["history"])
+        opt_steps_done = int(rckpt["opt_steps_done"])
+        elapsed_prior = float(rckpt.get("elapsed_sec_prior", 0.0))
+        start_epoch = int(rckpt["epoch"]) + 1
+        # Unconditionally atomically overwrite dinov3_only_best.pt from verified resume best_state
+        # so pre-existing stale files in save_dir can NEVER mix into official eval or archival.
+        if best_state is None:
+            raise RuntimeError("Resume checkpoint has best_state=None; cannot guarantee consistent best weights.")
+        atomic_torch_save(
+            {
+                "decoder": best_state,
+                "meta": best_meta if best_meta is not None else (history[best_epoch - 1] if best_epoch > 0 else {}),
+                "params": param_info,
+            },
+            save_dir / "dinov3_only_best.pt",
+        )
+        restore_rng_state(rckpt["rng_state"])
+        print(
+            f"[dinov3_only] Resumed verified checkpoint from {args.resume_ckpt}: "
+            f"completed_ep={start_epoch - 1}, opt_steps={opt_steps_done}, best_ep={best_epoch} ({best_miou:.2f}%)",
+            flush=True,
+        )
+
     t0 = time.time()
 
-    for ep in range(1, args.epochs + 1):
+    for ep in range(start_epoch, args.epochs + 1):
         model.train()
         optimizer.zero_grad(set_to_none=True)
         loss_acc = 0.0
@@ -360,6 +503,7 @@ def main() -> None:
                 scaler.update()
                 optimizer.zero_grad(set_to_none=True)
                 scheduler.step()
+                opt_steps_done += 1
 
         val_res = evaluate(
             model,
@@ -387,7 +531,8 @@ def main() -> None:
             "val_mF1": val_res["final"]["mF1"],
             "val_OA": val_res["final"]["OA"],
             "per_class_IoU": val_res["final"]["per_class_IoU"],
-            "elapsed_sec": round(time.time() - t0, 1),
+            "opt_steps_done": opt_steps_done,
+            "elapsed_sec": round(elapsed_prior + (time.time() - t0), 1),
         }
         history.append(rec)
         split_tag = "dev_mIoU" if dev_ds is not None else "val_mIoU"
@@ -398,23 +543,56 @@ def main() -> None:
             f"ms={rec['avg_val_latency_ms']}",
             flush=True,
         )
+        cur_state_cpu = _non_backbone_state(model)
         if cur_miou > best_miou:
             best_miou = cur_miou
             best_epoch = ep
+            best_meta = dict(rec)
             best_eval_res = val_res
             best_per_image_val_miou = val_res["per_image_val_mIoU"]
             best_per_image_by_round_miou = val_res["per_image_by_round_mIoU"]
             best_per_image_by_round_bnd_miou = val_res["per_image_by_round_bnd_mIoU"]
-            best_state = {
-                k: v.detach().cpu().clone()
-                for k, v in model.state_dict().items()
-                if not k.startswith("dinov3_expert.")
+            best_state = {k: v.clone() for k, v in cur_state_cpu.items()}
+            atomic_torch_save({"decoder": best_state, "meta": rec, "params": param_info}, save_dir / "dinov3_only_best.pt")
+
+        if args.save_resume_ckpt:
+            resume_payload = {
+                "epoch": ep,
+                "opt_steps_done": opt_steps_done,
+                "elapsed_sec_prior": elapsed_prior + (time.time() - t0),
+                "model_state": cur_state_cpu,
+                "best_state": best_state,
+                "best_meta": best_meta,
+                "best_miou": best_miou,
+                "best_epoch": best_epoch,
+                "best_eval_res": best_eval_res if dev_ds is None else None,
+                "best_per_image_val_miou": best_per_image_val_miou,
+                "best_per_image_by_round_miou": best_per_image_by_round_miou,
+                "best_per_image_by_round_bnd_miou": best_per_image_by_round_bnd_miou,
+                "history": history,
+                "optimizer_state": optimizer.state_dict(),
+                "scheduler_state": scheduler.state_dict(),
+                "scaler_state": scaler.state_dict(),
+                "rng_state": capture_rng_state(),
+                "split_hashes": split_hashes,
+                "effective_train_fingerprint": effective_train_fp,
+                "config": {
+                    "dataset": ds_cfg["name"],
+                    "seed": args.seed,
+                    "model_config": model_cfg_dict,
+                    "args": vars(args),
+                },
+                "source_version": source_version,
             }
-            torch.save({"decoder": best_state, "meta": rec, "params": param_info}, save_dir / "dinov3_only_best.pt")
+            # Immutable per-epoch filename eliminates concurrent read/replace races
+            atomic_save_resume_checkpoint(resume_payload, save_dir / f"resume_ep{ep}.pt")
+        if args.stop_after_epoch > 0 and ep >= args.stop_after_epoch:
+            print(f"[dinov3_only] Early stop after epoch {ep} (--stop_after_epoch={args.stop_after_epoch}).", flush=True)
+            return
 
     final_official_val = best_eval_res
     if dev_ds is not None and best_state is not None:
-        model.load_state_dict(best_state, strict=False)
+        _load_non_backbone_state_strict(model, best_state)
         final_official_val = evaluate(
             model,
             official_val_loader,
@@ -450,7 +628,7 @@ def main() -> None:
                 None, official_val_ds, assert_no_overlap=False, include_all_ids=True
             )
         else:
-            model.load_state_dict(best_state, strict=False)
+            _load_non_backbone_state_strict(model, best_state)
             _, full_val_ds = build_rs_datasets(
                 cfg, cache_dir=args.cache_dir, max_train_samples=4, max_val_samples=None, allow_val_fallback=True
             )
@@ -490,6 +668,7 @@ def main() -> None:
         "selection_split": select_split,
         "dev_val_fraction": float(args.dev_val_fraction),
         "params": param_info,
+        "opt_steps_done": opt_steps_done,
         "train_samples": len(train_ds),
         "val_samples": len(official_val_ds),
         "train_ids_sha256": manifest["train_ids_sha256"],
@@ -515,13 +694,10 @@ def main() -> None:
         summary["dev_samples"] = len(dev_ds)
         summary["dev_history"] = history
         summary["best_dev_mIoU"] = best_miou
-    with open(save_dir / "train_history.json", "w", encoding="utf-8") as f:
-        json.dump(summary, f, indent=2)
+    atomic_json_dump(summary, save_dir / "train_history.json")
     if args.output_json:
         out_p = Path(args.output_json)
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        with open(out_p, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
+        atomic_json_dump(summary, out_p)
         print(f"[dinov3_only] Saved summary JSON to {out_p}", flush=True)
 
 
