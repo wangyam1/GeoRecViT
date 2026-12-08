@@ -10,6 +10,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -591,8 +592,17 @@ def main() -> None:
             return
 
     final_official_val = best_eval_res
+    best_ckpt = save_dir / "dinov3_only_best.pt"
+    best_ckpt_sha256: str | None = None
     if dev_ds is not None and best_state is not None:
-        _load_non_backbone_state_strict(model, best_state)
+        assert best_ckpt.is_file(), f"Missing best checkpoint on disk: {best_ckpt}"
+        best_ckpt_sha256 = hashlib.sha256(best_ckpt.read_bytes()).hexdigest()
+        bck_disk = torch.load(best_ckpt, map_location="cpu", weights_only=True)
+        if int(bck_disk.get("meta", {}).get("epoch", -1)) != int(best_epoch):
+            raise RuntimeError(
+                f"On-disk best checkpoint epoch mismatch: {bck_disk.get('meta', {}).get('epoch')} != {best_epoch}"
+            )
+        _load_non_backbone_state_strict(model, bck_disk["decoder"])
         final_official_val = evaluate(
             model,
             official_val_loader,
@@ -618,6 +628,8 @@ def main() -> None:
             f"OA={final_official_val['final']['OA']:.2f}",
             flush=True,
         )
+    elif best_ckpt.is_file():
+        best_ckpt_sha256 = hashlib.sha256(best_ckpt.read_bytes()).hexdigest()
 
     full_val_res = None
     full_val_manifest = None
@@ -679,6 +691,8 @@ def main() -> None:
         "best_epoch": best_epoch,
         "best_selection_mIoU": best_miou,
         "best_val_mIoU": float(final_official_val["final"]["mIoU"]),
+        "checkpoint_best": str(best_ckpt),
+        "best_ckpt_sha256": best_ckpt_sha256,
         "per_image_val_mIoU": best_per_image_val_miou,
         "per_image_by_round_mIoU": best_per_image_by_round_miou,
         "per_image_by_round_bnd_mIoU": best_per_image_by_round_bnd_miou,

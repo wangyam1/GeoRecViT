@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import asdict
+import hashlib
 import json
 from pathlib import Path
 import random
@@ -732,8 +733,10 @@ def main() -> None:
             return
 
     final_official_val = best_eval_res
+    best_ckpt = save_dir / "georecvit_links_best.pt"
+    best_ckpt_sha256: str | None = None
     if dev_ds is not None:
-        best_ckpt = save_dir / "georecvit_links_best.pt"
+        best_ckpt_sha256 = hashlib.sha256(best_ckpt.read_bytes()).hexdigest()
         load_georecvit_links(
             model,
             best_ckpt,
@@ -765,6 +768,8 @@ def main() -> None:
             f"ms={final_official_val['avg_val_latency_ms']}",
             flush=True,
         )
+    elif best_ckpt.is_file():
+        best_ckpt_sha256 = hashlib.sha256(best_ckpt.read_bytes()).hexdigest()
 
     assert final_official_val is not None
     summary = {
@@ -781,7 +786,8 @@ def main() -> None:
         "best_epoch": best_epoch,
         "best_selection_mIoU": best_miou,
         "best_val_mIoU": float(final_official_val["final"]["mIoU"]),
-        "checkpoint_best": str(save_dir / "georecvit_links_best.pt"),
+        "checkpoint_best": str(best_ckpt),
+        "best_ckpt_sha256": best_ckpt_sha256,
         "manifest": manifest,
         "history": history,
         "final_official_val": final_official_val,
